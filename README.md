@@ -119,6 +119,7 @@ docs/                                # 本仓库 skill 产出的知识文档（�
 - **iOS 蓝牙设备连接与 OTA 固件升级知识体系**——连接后工程实践 / 断开重连状态机 / 指数退避 / OTA（DFU）全流程 / Nordic DFU 集成 / 排障与速查
 - **iOS 内存与性能调优知识体系**——内存布局 / ARC 与引用关系 / 循环引用与泄漏排查 / Memory Graph 与 Instruments 四件套 / 启动、卡顿、包体积优化 / 性能回归 SOP
 - **iOS 开发语言与运行时知识体系**——OC / Swift / C++ 选型与混编 / OC Runtime（消息转发、Method Swizzling、KVO）/ Swift 派发与 Swift 6 并发 / 与 UIKit/SwiftUI 的协作
+- **iOS 灵光一闪技术方案新手实战**——渲染（shadowPath、hitTest 透传、sizeThatFits）/ 并发（SerialExecutor、AsyncStream、任务取消）/ 混编与可测试单例 / 预解码与 NSCache / 蓝牙重连与自适应分包 / 调试监控（点击日志、看门狗、mmap 日志、分阶段计时）/ 键盘避让 / 路由与配置收敛 / 动手 SOP 与速查
 
 **agent/**
 
