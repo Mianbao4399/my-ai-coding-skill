@@ -116,7 +116,7 @@ docs/                                # 本仓库 skill 产出的知识文档（�
 - **iOS 游戏工程与出包知识体系**——四大引擎导出、运行原理、从零到真机 SOP、签名/崩溃/性能排查、研发与发行协作
 - **iOS 与 RN 桥接知识体系**——双世界模型与线程、旧桥/新架构（JSI/TurboModule/Codegen）双语实操、0.75+iOS 15 版本适配、原生 SDK 封装实战与升级 SOP
 - **iOS 数字车钥匙与蓝牙远程唤醒知识体系**——三条路线选型、CCC 与 Apple Wallet CarKey、NFC/UWB/BLE 三通道分工、CoreBluetooth 状态恢复与 TN3115 规则、最小可跑 Demo 与排障速查
-- **iOS 蓝牙设备连接与 OTA 固件升级知识体系**——连接后工程实践 / 断开重连状态机 / 指数退避 / OTA（DFU）全流程 / Nordic DFU 集成 / 排障与速查
+- **iOS 蓝牙设备连接与 OTA 固件升级知识体系**——连接后工程实践 / 断开重连状态机 / 指数退避 / 多设备并发 / OTA（DFU）全流程 / 吞吐量估算、拆帧与能力协商 / Nordic DFU 集成 / 排障与速查 / 兼容性清单
 - **iOS 内存与性能调优知识体系**——内存布局 / ARC 与引用关系 / 循环引用与泄漏排查 / Memory Graph 与 Instruments 四件套 / 启动、卡顿、包体积优化 / 性能回归 SOP
 - **iOS 开发语言与运行时知识体系**——OC / Swift / C++ 选型与混编 / OC Runtime（消息转发、Method Swizzling、KVO）/ Swift 派发与 Swift 6 并发 / 与 UIKit/SwiftUI 的协作
 - **iOS 灵光一闪技术方案新手实战**——渲染（shadowPath、hitTest 透传、sizeThatFits）/ 并发（SerialExecutor、AsyncStream、任务取消）/ 混编与可测试单例 / 预解码与 NSCache / 蓝牙重连与自适应分包 / 调试监控（点击日志、看门狗、mmap 日志、分阶段计时）/ 键盘避让 / 路由与配置收敛 / 动手 SOP 与速查

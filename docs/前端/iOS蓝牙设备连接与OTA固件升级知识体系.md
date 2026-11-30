@@ -1,8 +1,8 @@
 # iOS 蓝牙设备连接与 OTA 固件升级知识体系（新手友好版）
 
-> 覆盖：蓝牙（BLE）连接后的工程实践 / 断开与重连状态机 / 指数退避 / OTA 固件升级全流程 / 与硬件配合的协议约定与时序 / Nordic DFU 库集成 / 升级后连不上的四层排查 / 最小可跑 DFU 升级 SOP / 排障与速查
+> 覆盖：蓝牙（BLE）连接后的工程实践 / 断开与重连状态机 / 指数退避 / 多设备并发 / OTA 固件升级全流程 / 与硬件配合的协议约定、吞吐量与拆帧 / Nordic DFU 库集成 / 升级后连不上的四层排查 / 最小可跑 DFU 升级 SOP / 排障与速查 / 兼容性清单
 > 阅读方式：每个概念先讲"是什么（带比喻）"，再讲"为什么需要它"，最后讲"怎么用 / 怎么排查"。专业名词首次出现均做中英对照，并给一句大白话。
-> 信息核验日期：2026-11-25。动态信息（库版本、工具下载入口）以官方页面为准，文末附链接。
+> 信息核验日期：2026-12-01。动态信息（库版本、工具下载入口）以官方页面为准，文末附链接。文中标【待实测】【待核验】的是尚未取得权威来源确认的经验性结论，动手前请自行验证。
 > 姊妹篇：广播、扫描、系统唤醒与后台状态恢复，见《iOS 数字车钥匙与蓝牙远程唤醒知识体系》。
 
 ---
@@ -19,6 +19,7 @@
 - [七、常见报错与排查](#七常见报错与排查)
 - [八、高频速查表](#八高频速查表)
 - [九、踩坑清单](#九踩坑清单)
+- [十、兼容性清单](#十兼容性清单)
 - [附录：实操入口地图](#附录实操入口地图)
 - [官方与参考链接](#官方与参考链接)
 
@@ -31,7 +32,11 @@
 | 固件 | Firmware | 设备大脑里装的程序 | OTA 要更新的对象 |
 | 空中升级 | OTA（Over-The-Air） | 给设备寄"系统更新包裹" | 不接线，无线更新固件 |
 | 升级模式 | DFU（Device Firmware Update） | 设备的"装修模式" | 只收固件、不干业务的状态 |
-| 引导程序 | Bootloader | 出厂焊死的"BIOS" | 决定从哪个分区启动，永不升级 |
+| 引导程序 | Bootloader | 出厂预装的"BIOS" | 决定从哪个分区启动；独立于应用固件，应用刷失败不会动到它 |
+| 设备会话 | Session | 一间客房一本登记簿 | 每台设备自己的状态机、计数和缓冲，多设备互不干扰 |
+| 吞吐量 | Throughput | 一趟车能拉多少货 × 一天跑几趟 | 由单包大小和连接间隔共同决定 |
+| 拆帧 | Framing | 按快递单上的长度切包裹 | 从字节流里切出完整的一帧帧 |
+| 能力协商 | Capability Negotiation | 点菜前先问"今天有什么菜" | 连上先问对端支持什么，再决定发什么指令 |
 | A/B 双分区 | A/B Partition | 新旧两套装修方案 | 新固件刷进 B 区，失败回退 A 区 |
 | 数据包 / 帧 | Packet / Frame | 快递一件一件送 | 数据按小包收发、逐包确认 |
 | 校验 | CRC（Cyclic Redundancy Check） | 收货前核对装箱单 | 验证数据在传输中有没有出错 |
@@ -73,7 +78,7 @@
 
 ### 1.3 本文范围
 
-本文只讲连接建立之后的工程实践：链路断了怎么办（第二章）、设备固件怎么升级（第三、四、五章）、怎么动手跑通一次（第六章）、出问题怎么排查（第七章）。示例语境是 OBD 诊断盒，机制对智能硬件、物联网设备通用。
+本文只讲连接建立之后的工程实践：链路断了怎么办（第二章）、设备固件怎么升级（第三、四、五章）、怎么动手跑通一次（第六章）、出问题怎么排查（第七章）。示例语境是 OBD 诊断盒，机制对智能硬件、物联网设备通用。多台设备同时在线（2.9）、协议怎么设计（4.4–4.6）、不同手机和不同固件之间的差异（第十章）也在本文范围。
 
 ---
 
@@ -90,7 +95,7 @@
 - **`error == nil`**：断开是 App 自己调 `cancelPeripheralConnection(_:)` 主动发起的，不需要重连。
 - **`error != nil`**：意外断开（设备关机、超出范围、链路丢失），按重连策略处理。
 
-这一行判断是整个重连逻辑的第一道岔路口。
+这一行判断是整个重连逻辑的第一道岔路口。它有一个已知的风险点，见 2.8。
 
 ### 2.3 断开后要做的四件事
 
@@ -119,14 +124,18 @@
 func centralManager(_ central: CBCentralManager,
                     didDisconnectPeripheral peripheral: CBPeripheral,
                     error: Error?) {
-    guard error != nil else { return }          // 主动断开，不重连
+    tearDownSession(peripheral)                 // 无论哪种断开，先清现场（见 2.3）
+    guard error != nil else {                   // 主动断开，不重连
+        state = .disconnected
+        return
+    }
     state = .reconnecting                        // 状态机切换，UI 同步
     retryCount += 1
     guard retryCount <= maxRetry else {          // 次数用完，终止并上报
         state = .error
         return
     }
-    let delay = Double(1 << min(retryCount, 5))  // 1s、2s、4s、8s……封顶 32s
+    let delay = min(Double(1 << (retryCount - 1)), 32)   // 1s、2s、4s、8s……封顶 32s
     DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
         // iOS 会缓存 CBPeripheral 对象，直接 connect，不必重新扫描
         central.connect(peripheral)
@@ -149,6 +158,48 @@ func centralManager(_ central: CBCentralManager,
 | `error` | 重试超限、权限异常等不可用态 | `disconnected`（用户手动重试） |
 
 纪律：状态变化收敛到一个入口函数，非法迁移直接断言并打日志。散落在各处的 `isConnected` 布尔标志，是这类模块腐化的开端。
+
+### 2.8 设备主动断开，error 可能也是 nil【待实测】
+
+按 2.2 的官方语义，error 为 nil 就是 App 自己断的。但不少开发者反馈：设备端主动断开时（重启、进升级模式、自己挂断链路），回调里的 error 同样可能是 nil。这条没有权威来源确认，属于经验性结论。如果成立，只看 error 会把"设备重启"误判成"App 主动断开"，于是不重连——OTA 结束后设备重启正是这种情况，会直接卡住 4.2 的第 ⑥ 步。
+
+稳妥做法是不依赖 error 的取值：App 自己记一个"是我主动断的"标记，调 `cancelPeripheralConnection` 前置 true，回调里看到标记才跳过重连，看完立刻复位。
+
+每接入一款设备，建议让设备端主动断开一次、把回调里的 error 打印出来，结果记进项目的设备适配表（见第十章）。
+
+### 2.9 多设备并发：按设备拆 session
+
+**是什么**：一台手机同时连着多台设备，比如 OBD 盒、胎压传感器、车载终端各一台。Session（会话）是"一台设备一本登记簿"——这台设备的状态机、重试计数、拼帧缓冲、待发队列都放在它自己的对象里。
+
+**为什么需要**：2.5 的示例只有一份 `state` 和 `retryCount`，两台设备同时在线时会互相覆盖——A 断开把状态改成 `reconnecting`，B 明明连着却被当成断线。并发问题的根源几乎都是"全局只有一份状态"。
+
+**怎么做**：
+
+1. 一个 App 只建一个 `CBCentralManager`，它的回调按 `peripheral.identifier` 分流到各自的 session；
+2. 用 `[UUID: DeviceSession]` 字典管理所有在线设备；
+3. 断连、重连、清现场这些逻辑全部写进 session 内部，回调里只做一件事：找到对应的 session 再转交。
+
+```swift
+final class DeviceSession {                 // 每台设备一份，互不干扰
+    let peripheral: CBPeripheral
+    var state: ConnectionState = .disconnected
+    var retryCount = 0
+    var frameBuffer: [UInt8] = []           // 拼帧缓冲（见 4.5）
+
+    init(peripheral: CBPeripheral) { self.peripheral = peripheral }
+}
+
+// centralManager(_:didDisconnectPeripheral:error:) 回调里，第一件事是找 session
+guard let session = sessions[peripheral.identifier] else { return }
+session.handleDisconnect(error: error)      // 后面的逻辑全在 session 内部
+```
+
+**边界**：
+
+- **连接数上限**：iPhone 同时连接的 BLE 外设数量有上限，超了会报 `connectionLimitReached`。官方没有公布具体数字，论坛里旧机型实测 6~7 台、新机型更多【待核验，以真机实测为准】。超过上限要在 App 层排队连接。
+- **OTA 一次只做一台**：升级期间链路基本被占满，多台同时升级只会一起变慢、一起超时。
+- **优先级**：车辆场景里和安全相关的连接优先，资源紧张时主动断开低优先级设备。
+- **后台**：App 进后台后系统对扫描和连接的限制更严，多设备后台保活见姊妹篇。
 
 ---
 
@@ -232,8 +283,79 @@ iOS App                    设备（固件）
 - **状态机驱动**：`待机 → 校验版本 → 传输中 → 校验中 → 等待重启 → 重连验证 → 完成/失败`，每个阶段对应不同 UI，进度条文案跟着变。
 - **每包超时重传**：ACK 等待一般 300ms–1s；超时重发同一包，连续失败 3 次就终止流程，别无限重试。
 - **断点续传**：记住设备最后 ACK 的序号，断线重连后从下一包继续，不必从头传。
-- **防呆**：传输中锁住页面操作，退出弹确认框。开传前过一遍检查清单：手机电量充足、蓝牙开启；**设备电量低于硬件协议规定的阈值就拒绝发起**（刷写中途掉电是最常见的升级失败诱因）；固件包 MD5 校验通过（失败先重新下载，仍失败查分发缓存是不是发了旧包）；确认设备存储空间足够——它对应系统错误码里的 `outOfSpace`（见 8.1）。
+- **防呆**：传输中锁住页面操作，退出弹确认框。开传前过一遍检查清单：手机电量充足、蓝牙开启；**设备电量低于硬件协议规定的阈值就拒绝发起**（刷写中途掉电是最常见的升级失败诱因）；固件包 MD5 校验通过（失败先重新下载，仍失败查分发缓存是不是发了旧包）；确认设备存储空间足够——设备侧空间不足会以 DFU 层的 `remoteExtendedErrorInsufficientSpace` 上报（见 7.6）。
 - **提速**：协商大 MTU、`.withoutResponse` 连续写多包（带序号）+ 窗口确认，而不是每包都等回执。
+
+### 4.4 吞吐量估算与连接参数
+
+**是什么**：连接间隔 Connection Interval 是连上之后手机和设备每隔多久碰一次头，每次碰头叫一个连接事件，能发几个包。吞吐量 Throughput 由两个数相乘得出：一次能装多少 × 一秒碰几次头。
+
+**估算公式**（理想值，实际受重传和回执影响会更低）：
+
+```
+吞吐量 ≈ (MTU − 3) × 每个连接事件的包数 ÷ 连接间隔
+```
+
+减 3 是 ATT 头的开销。举例：MTU 协商到 185，单包有效 182 字节，连接间隔 30ms、每次碰头 4 个包，吞吐量约 182 × 4 ÷ 0.03 ≈ 24KB/s，500KB 的固件理想情况 20 多秒传完；用 `.withResponse` 每包等回执，时间明显拉长。拿到这个数就能判断"OTA 慢"是正常的链路上限，还是哪里出了问题。
+
+**连接间隔不由 App 决定**：iOS 没有让 App 设置连接间隔的 API，间隔由设备固件向 iOS 发请求、双方协商。Apple 对固件请求的参数有明确要求，不满足就会被拒绝、维持原间隔：
+
+- Interval Max × (Slave Latency + 1) ≤ 2 秒
+- Interval Max × (Slave Latency + 1) × 3 < 连接监督超时（Connection Supervision Timeout，多久没收到对方消息算断线）
+- Slave Latency ≤ 30
+- 2 秒 ≤ 连接监督超时 ≤ 6 秒
+- Interval Min ≥ 15ms 且是 15ms 的整数倍，Interval Max 比 Interval Min 大至少 15ms【待核验：此条来自 Apple 开发者论坛，未在前四条的官方文档里找到】
+
+所以 OTA 慢如果是间隔拖的，要请硬件同事改固件里的连接参数请求，App 侧无能为力。想再提速，L2CAP 专用通道（`connectL2CAPChannel`）是另一条路，需要固件配合，本文不展开。
+
+### 4.5 拆帧：粘包和半包
+
+**是什么**：一次 notify 回调拿到的只是一段字节，不保证刚好是一帧。两帧粘在一起叫粘包，一帧被切成两段叫半包。拆帧 Framing 就是"按快递单上的长度切包裹"：帧头找起点 → 读长度字段 → 攒够一整帧 → CRC 校验 → 不对就丢掉重来。
+
+```swift
+var buffer: [UInt8] = []                    // 每台设备一份，放在 session 里（见 2.9）
+
+func feed(_ chunk: Data) -> [Frame] {       // 每次 notify 调一次
+    buffer.append(contentsOf: chunk)
+    var frames: [Frame] = []
+    while let (frame, used) = tryParse(buffer) {   // 解出一帧就切掉，接着解下一帧
+        frames.append(frame)
+        buffer.removeFirst(used)
+    }
+    return frames                           // 粘包：一次返回多帧；半包：这次返回空，等下一包
+}
+
+func tryParse(_ b: [UInt8]) -> (Frame, Int)? {
+    guard let start = b.firstIndex(of: 0xAA) else { return (Frame.invalid, b.count) }  // 1 没有帧头，全丢
+    guard b.count - start >= 5 else {       // 2 帧头之后的"头"还没收全
+        return start == 0 ? nil : (Frame.invalid, start)   // 先清掉帧头前的垃圾，再等下一包
+    }
+    let length = Int(b[start + 4])          // 3 长度字段（示例：第 5 个字节），按你的协议文档改
+    let total = 5 + length + 2              // 头 5 字节 + 数据 + CRC 2 字节
+    guard b.count - start >= total else { return nil }     // 4 数据没攒够，等
+    let body = Array(b[start..<(start + total)])
+    guard crc16(Array(body.dropLast(2))) == Array(body.suffix(2)) else {
+        return (Frame.invalid, start + 1)   // 5 校验失败：丢掉帧头后 1 字节，重新找下一个帧头
+    }
+    return (Frame(body), start + total)
+}
+```
+
+`Frame` 是自定义结构体，`.invalid` 表示这一段丢弃、不计入业务。断连时记得把 buffer 清空，否则重连后第一帧一定校验失败（见 2.3）。
+
+**字节序** Endianness 是另一个高频坑：长度、序号、CRC 这些占多个字节的字段，高字节在前（大端 Big-Endian）还是低字节在前（小端 Little-Endian），必须和固件文档逐字段对齐。两边字节序不一致时，表现为"长度永远大得离谱"或"CRC 永远不对"。
+
+### 4.6 协议版本与能力协商
+
+**是什么**：App 更新得快、存量设备固件五花八门，App 发一条旧固件不认识的指令，设备要么不回、要么回错误码。能力协商 Capability Negotiation 是"点菜前先问今天有什么菜"：连上先问对端支持哪些功能、协议第几版，再决定发哪套指令。
+
+**怎么做**：
+
+1. 连接流程里固定加一步"读版本"：协议版本、固件版本各读一次，存进 session；
+2. App 内按版本分支，新指令下发前先确认对端版本不低于要求；
+3. 遇到不认识的版本，按最低能力集工作，不要猜。
+
+**固件侧的配合约定**：新增字段只能追加在帧尾，已有字段的位置和长度不能动；这样旧 App 遇到新固件至少还能解出前面一段。
 
 ---
 
@@ -256,7 +378,7 @@ iOS App                    设备（固件）
 import NordicDFU
 import CoreBluetooth
 
-final class OtaManager: NSObject, DFUServiceDelegate, DFUProgressDelegate {
+final class OtaManager: NSObject, DFUServiceDelegate, DFUProgressDelegate, DFULoggerDelegate {
     private var controller: DFUServiceController?
 
     /// target 是已连接的 CBPeripheral，zipURL 是固件包的本地路径
@@ -270,17 +392,23 @@ final class OtaManager: NSObject, DFUServiceDelegate, DFUProgressDelegate {
     }
 
     func dfuStateDidChange(to state: DFUState) {
-        // .connecting → .starting → .enablingDfuMode → .uploading → .validating → .completed
-        // 注意：.validating 仅 Legacy DFU 出现，Secure DFU 的校验由 bootloader 完成
+        // 完整流转见 7.6；每次跳变都打日志，联调时按时间戳和设备日志对账
     }
 
     func dfuError(_ error: DFUError, didOccurWithMessage message: String?) {
         // 转入失败态并上报；对照 7.6 的 DFUError 速查表
     }
+
+    // 进度回调：percent 是 0~100 的百分比，直接绑进度条
+    func dfuProgressDidChange(for currentPart: Int, outOf totalParts: Int,
+                              bytesSent: Int, bytesDelivered: Int,
+                              totalBytesToDeliver: Int, timestamp: Date) {}
+
+    func logWith(_ level: LogLevel, message: String) { print("[DFU] \(message)") }
 }
 ```
 
-`DFUServiceController` 还提供暂停、恢复、中止三个操作。进度回调里能拿到百分比和分片信息，直接绑定进度条。库默认用窗口确认（每 12 包回执一次），这正是 4.3 说的提速机制，参数可通过 `packetReceiptNotificationParameter` 调整。
+`DFUServiceController` 还提供暂停、恢复、中止三个操作。进度回调的参数列表以所装库版本的文档为准【待核验】。库默认用窗口确认（每 12 包回执一次），这正是 4.3 说的提速机制，参数可通过 `packetReceiptNotificationParameter` 调整。
 
 ---
 
@@ -304,7 +432,7 @@ final class OtaManager: NSObject, DFUServiceDelegate, DFUProgressDelegate {
 | 准备项 | 要求 | 说明 |
 |---|---|---|
 | Mac | 能装当前 Xcode | Xcode 从 App Store 装 |
-| iPhone | 真机，支持 BLE | 模拟器没有蓝牙硬件，一切 BLE 功能必须真机 |
+| iPhone | 真机，支持 BLE | 验收一律用真机。Xcode 15 起模拟器可以在两台模拟器之间跑 CoreBluetooth，但这条未在官方文档核实【待核验】，且模拟器复现不了信号干扰、机型差异等真实链路问题 |
 | BLE 设备 | Nordic 开发板（nRF52 DK 等）或量产设备 | 固件须带 DFU Bootloader，见 5.1 |
 | 固件包 | 硬件同事提供的 `.zip` DFU 包 | 内含新固件 + init packet 校验信息 |
 | 工具 | nRF Connect（App Store） | Nordic 官方 App，自带 DFU 与日志 |
@@ -333,7 +461,7 @@ Podfile 里加一行 `pod 'NordicDFU'` → 终端执行 `pod install` → 之后
 |---|---|---|
 | 传输中断蓝牙 | 手机设置里关蓝牙再开 | 库进入错误态，App 可重试 |
 | 设备中途断电 | 传输到 50% 拔掉设备 | App 报断连；设备重启后停在应用模式，可重新升级 |
-| 升级中杀 App | 传输中上划强杀 | 设备侧仍在 bootloader 等待；重开 App 扫 DFU 广播恢复 |
+| 升级中杀 App | 传输中上划强杀 | 设备留在 bootloader 等待一段时间，超时后回到旧应用（时限取决于 bootloader 配置【待核验】）；重开 App 扫 DFU 广播恢复 |
 | 升级中来电 | 打电话打断 | App 保持失败态，不展示错误的新版本 |
 
 ### 6.6 第 5 步：重启验证与验收
@@ -355,7 +483,7 @@ Podfile 里加一行 `pod 'NordicDFU'` → 终端执行 `pod install` → 之后
 **怎么办**：
 1. 发起连接的同时自己起计时器（10 秒左右）。
 2. 超时后调 `cancelPeripheralConnection(_:)`，转入失败态并允许重试。
-3. 检查设备是否被别的手机占用（BLE 通常单连接），或换台手机交叉测试。
+3. 看设备是不是连在别的手机上：多数外设固件同一时刻只接一个连接，被占用时通常停止可连接广播，在 App 这边表现为请求一直挂着。断开另一台手机再试，或换台手机交叉测试。
 
 **预防**：把"连接超时计时器"做进连接管理器，所有连接都走它。
 
@@ -405,7 +533,7 @@ Podfile 里加一行 `pod 'NordicDFU'` → 终端执行 `pod install` → 之后
 
 **现象**：传输到一半断电、断蓝牙，担心设备废了。
 
-**原理（新手版）**：好的升级机制本身防砖——bootloader 是出厂写死、永不升级的"引导管理员"，任何固件都动不了它；很多方案还有 A/B 双分区，新固件刷进 B 区，校验通过才切换启动，失败仍从 A 区启动旧版本。
+**原理（新手版）**：好的升级机制本身防砖——bootloader 是独立在应用固件之外的一层，应用刷坏了它还在，由它决定下次从哪个分区启动；很多方案还有 A/B 双分区，新固件刷进 B 区，校验通过才切换启动，失败仍从 A 区启动旧版本。bootloader 自己也可以升级：Nordic 官方文档写明 Secure DFU Bootloader 接受包含新 bootloader 的固件包，只是升级它的风险比升级应用高，要更谨慎。
 
 **怎么办**：设备真停在 bootloader（表现为只广播 DFU 名）时，用 7.4 的恢复流程重新刷固件即可，这不算砖。
 
@@ -446,7 +574,7 @@ Podfile 里加一行 `pod 'NordicDFU'` → 终端执行 `pod install` → 之后
 | `remoteExtendedErrorHwVersionFailure` | 硬件版本与升级要求不匹配 | **包刷错型号了** |
 | `remoteExtendedErrorFwVersionFailure` | 固件版本过低 | 回退保护生效，旧版本包被拒 |
 | `remoteExtendedErrorSdVersionFailure` | 兼容的 SoftDevice 列表不含当前设备 | 包与设备底层软件不兼容 |
-| `remoteExtendedErrorInsufficientSpace` | 设备空间不足 | 固件太大，对应系统层的 `outOfSpace` |
+| `remoteExtendedErrorInsufficientSpace` | 设备空间不足 | 固件超过设备为升级预留的分包空间 |
 | `remoteExtendedErrorVerificationFailed` | 收到的固件哈希与 init packet 不符 | 传输损坏或包被改过，重新下载 |
 | `fileInvalid` | 固件文件不受支持 | 拿错文件或格式用错入口 |
 
@@ -468,12 +596,14 @@ Podfile 里加一行 `pod 'NordicDFU'` → 终端执行 `pod install` → 之后
 | `notConnected` | 设备当前未连接 | 断开后仍去读写 |
 | `connectionTimeout` | 连接超时 | 系统侧连接尝试超时 |
 | `connectionFailed` | 连接失败 | 设备不在广播或被占用 |
-| `connectionLimitReached` | 已达最大连接数 | 设备被别的手机占着 |
-| `outOfSpace` | 设备空间不足 | OTA 写入阶段设备存储不够 |
+| `connectionLimitReached` | 手机本机的连接数已达上限 | 同时连的外设太多，在 App 层排队（见 2.9） |
+| `outOfSpace` | 系统侧空间不足 | 罕见；设备 flash 不够不走这个码，看 7.6 的 DFU 错误 |
 | `operationCancelled` | 操作被取消 | 自己调用 cancel 后收到 |
 | `invalidHandle` | 属性句柄无效 | 拿着断连前的旧特征引用操作 |
 | `invalidParameters` | 参数无效 | UUID 或参数配置有问题 |
 | `peerRemovedPairingInformation` | 对端删除了配对信息 | 设备清掉了配对记录 |
+
+CBError 整个域描述的都是 iOS 系统侧的状态，不是外设的状态。`connectionLimitReached` 的"设备"指 iPhone 本机；`outOfSpace` 的官方原文只写"设备空间不足"，指的是哪一侧没有在官方页面逐字确认【待核验】，但不应把它当作外设 flash 不足的依据。
 
 ### 8.2 断连处理四件事
 
@@ -503,6 +633,24 @@ Podfile 里加一行 `pod 'NordicDFU'` → 终端执行 `pod install` → 之后
 | J-Link RTT Viewer | SEGGER 官网，随 J-Link 软件包分发 | 看设备侧日志（bootloader / 固件的 RTT 输出），与 App 日志对账 |
 | Console.app | macOS 自带 | 看系统蓝牙守护进程日志 |
 
+### 8.5 CBATTError：设备侧拒绝读写的原因码
+
+8.1 的 CBError 是系统侧的错，这一张是设备侧的错——读写请求发到了设备，设备拒绝并在回调里回一个 `CBATTError`。两张表别混用。下表含义按蓝牙规范的 ATT 错误码解释，Apple 的措辞以文末链接为准。
+
+| 错误码 | 含义 | 常见场景与处理 |
+|---|---|---|
+| `readNotPermitted` / `writeNotPermitted` | 不允许读 / 写 | 特征没开对应属性，或需要先加密；核对服务表 |
+| `insufficientAuthentication` | 加密等级不够，要求配对 | App 读写需要加密的特征时系统会自动弹配对框【经验做法】，重新配对 |
+| `insufficientEncryption` | 链路未加密 | 配对信息两边不一致（常伴随 `peerRemovedPairingInformation`），忽略设备后重新配对 |
+| `insufficientEncryptionKeySize` | 密钥长度不够 | 设备要求更强的加密，核对固件配置 |
+| `requestNotSupported` | 不支持这类请求 | 订阅了不支持 notify 的特征，或对短特征发"长读/长写" |
+| `invalidOffset` | 偏移越界 | 读长值 Blob Read 时 offset 超过长度 |
+| `invalidAttributeValueLength` | 写入长度不合法 | 单包超过设备允许的长度，MTU 没对上（见 3.4） |
+| `attributeNotFound` | 找不到这个属性 | iOS 服务缓存是旧的（见 5.2） |
+| `insufficientResources` | 设备资源不足 | 设备缓冲满了，降速重试 |
+
+出现 `insufficientAuthentication` 或 `insufficientEncryption` 时的通用处理：把"忽略此设备"再重新配对做成用户可点的引导，比让用户自己摸索设置页有效得多。
+
 ---
 
 ## 九、踩坑清单
@@ -516,11 +664,34 @@ Podfile 里加一行 `pod 'NordicDFU'` → 终端执行 `pod install` → 之后
 7. 升级中允许用户跳页、杀 App——升级断在半路，返工的是自己。
 8. 设备固件没实现 Service Changed 特征——升级后 iOS 还用旧服务缓存，连上找不到特征。
 9. 下载的固件包不校验 MD5 就开传——传坏了设备自校验失败，白等一轮。
-10. 只在模拟器上测蓝牙——没有真实蓝牙栈，BLE 功能一律真机验证。
+10. 只在模拟器上测蓝牙——模拟器复现不了信号、机型、系统版本的差异，BLE 功能验收一律真机。
 11. 扫描过滤死守旧设备名——升级模式下广播名和地址都可能变，永远扫不到"新"设备。
-12. 拿 CBError 的码去解释设备侧的 ATT 错误——两个域的错误码含义不同（见 8.1）。
+12. 拿 CBError 的码去解释设备侧的 ATT 错误——两个域的错误码含义不同（见 8.1、8.5）。
 13. 设备电量不足也发起升级——刷写中途掉电触发回退保护，又得从头来一遍（见 4.3）。
 14. 固件包与设备型号不匹配也硬刷——init packet 的硬件版本对不上，bootloader 直接拒刷（见 7.6）。
+15. 多设备共用一份状态和重试计数——A 断连把 B 的状态改掉，并发问题几乎都出在这（见 2.9）。
+16. 把 MTU、连接间隔写死在代码里——换台手机或升级系统就变，一律运行时读取（见 3.4、4.4）。
+17. 只靠 error 是不是 nil 判断断开是谁发起的——设备主动断开可能也报 nil，自己记标记（见 2.8）。
+
+---
+
+## 十、兼容性清单
+
+同一份 App，换一台手机、升一次系统、换一版固件，表现就可能不同。下面是常见的差异来源和对策。涉及具体数值的条目都是经验值，以真机实测为准。
+
+| 差异来源 | 表现 | 对策 |
+|---|---|---|
+| 机型不同，协商出的 MTU 不同 | 同样的代码，不同 iPhone 上 `maximumWriteValueLength(for:)` 返回值不一样；论坛实测常见 185，新机型到 247 甚至更高【经验值】 | 运行时读取，不写死（见 3.4） |
+| 系统版本变化 | 有开发者反馈系统大版本升级后协商出的 MTU 变小、连接表现变化【待核验】 | 回归测试覆盖主力机型 + 最新两个大版本 |
+| iOS 看不到 MAC 地址 | `identifier` 是 iOS 自己生成的 UUID，换一台手机就不一样 | 设备身份靠广播里的厂商数据或"设备序列号"特征；`identifier` 只用于本机缓存重连（见 2.4） |
+| 配对状态不一致 | 设备清了配对、或手机"忽略此设备"后，两边信息对不上，读写报加密类错误 | 统一处理 `insufficientEncryption` / `peerRemovedPairingInformation`，引导重新配对（见 8.5） |
+| iOS 服务缓存 | 固件服务表变了，iOS 还拿旧的 | 固件实现 Service Changed 特征（见 5.2） |
+| 固件版本参差 | 存量设备的固件版本五花八门，新指令旧固件不认 | 能力协商，按版本分支（见 4.6） |
+| 设备端连接参数不合规 | 固件请求的连接间隔不满足 Apple 规则，被拒绝后维持原间隔，OTA 慢 | 请硬件按 QA1931 调整参数（见 4.4） |
+| 2.4GHz 干扰 | 车内 Wi-Fi、热点和 BLE 同频，丢包、CRC 错增多 | 协议层靠重传和 CRC 兜底；OTA 时让设备尽量靠近手机 |
+| 后台与状态恢复 | 进后台后扫描和连接被限制，App 被杀后连接丢失 | 见姊妹篇的后台与状态恢复章节 |
+
+**建议维护一张设备适配表**：每接入一款设备、每换一台测试手机，记下协商出的 MTU、连接间隔、设备主动断开时 error 的取值（2.8）、是否实现 Service Changed。排查兼容性问题时，这张表比任何文档都快。
 
 ---
 
@@ -552,6 +723,9 @@ Podfile 里加一行 `pod 'NordicDFU'` → 终端执行 `pod install` → 之后
 
 - [centralManager(_:didDisconnectPeripheral:error:)](https://developer.apple.com/documentation/corebluetooth/cbcentralmanagerdelegate/centralmanager(_:diddisconnectperipheral:error:))（error 的两种取值；断开后服务与特征失效）
 - [CBError.Code](https://developer.apple.com/documentation/corebluetooth/cberror-swift.struct/code)（错误码表）
+- [CBError.connectionLimitReached](https://developer.apple.com/documentation/corebluetooth/cberror-swift.struct/connectionlimitreached)（官方原文"已达到最大连接数"，指手机本机）
+- [CBATTError.Code](https://developer.apple.com/documentation/corebluetooth/cbatterror-swift.struct/code)（设备侧 ATT 错误码，见 8.5）
+- [QA1931: Using the correct Bluetooth LE Advertising and Connection Parameters](https://developer.apple.com/library/archive/qa/qa1931/_index.html)（Apple 对连接参数的要求，已归档但规则仍适用；见 4.4）
 - [Best Practices for Interacting with a Remote Peripheral Device](https://developer.apple.com/library/archive/documentation/NetworkingInternetWeb/Conceptual/CoreBluetooth_concepts/BestPracticesForInteractingWithARemotePeripheralDevice/BestPracticesForInteractingWithARemotePeripheralDevice.html)（重连三招）
 - [Core Bluetooth Background Processing for iOS Apps](https://developer.apple.com/library/archive/documentation/NetworkingInternetWeb/Conceptual/CoreBluetooth_concepts/CoreBluetoothBackgroundProcessingForIOSApps/PerformingTasksWhileYourAppIsInTheBackground.html)（恢复后从 discoverServices 重新开始）
 - [Apple Bluetooth 工具页](https://developer.apple.com/bluetooth/)（PacketLogger 随 Additional Tools for Xcode 分发）
