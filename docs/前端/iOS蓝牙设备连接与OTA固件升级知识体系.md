@@ -1,6 +1,6 @@
 # iOS 蓝牙设备连接与 OTA 固件升级知识体系（新手友好版）
 
-> 覆盖：蓝牙（BLE）连接后的工程实践 / 断开与重连状态机 / 指数退避 / 多设备并发 / OTA 固件升级全流程 / 与硬件配合的协议约定、吞吐量与拆帧 / Nordic DFU 库集成 / 升级后连不上的四层排查 / 最小可跑 DFU 升级 SOP / 排障与速查 / 兼容性清单
+> 覆盖：蓝牙（BLE）连接后的工程实践 / 断开与重连状态机 / 指数退避 / 多设备并发 / 与 CarPlay 共存 / OTA 固件升级全流程 / 与硬件配合的协议约定、吞吐量与拆帧 / Nordic DFU 库集成 / 升级后连不上的四层排查 / 最小可跑 DFU 升级 SOP / 排障与速查 / 兼容性清单
 > 阅读方式：每个概念先讲"是什么（带比喻）"，再讲"为什么需要它"，最后讲"怎么用 / 怎么排查"。专业名词首次出现均做中英对照，并给一句大白话。
 > 信息核验日期：2026-12-01。动态信息（库版本、工具下载入口）以官方页面为准，文末附链接。文中标【待实测】【待核验】的是尚未取得权威来源确认的经验性结论，动手前请自行验证。
 > 姊妹篇：广播、扫描、系统唤醒与后台状态恢复，见《iOS 数字车钥匙与蓝牙远程唤醒知识体系》。
@@ -51,6 +51,10 @@
 | 协议栈 | SoftDevice | Nordic 芯片出厂自带的蓝牙底座 | 芯片里负责蓝牙底层通信的固件 |
 | 无按钮升级 | Buttonless DFU | 没有按键也能被 App 指挥进"装修模式" | 设备在应用运行时远程触发升级模式 |
 | 连接间隔 | Connection Interval | 连上后双方多久聊一次天 | 间隔越大越省电，但数据来得越慢 |
+| CarPlay 车载 | CarPlay | 蓝牙负责"接头认人"，Wi-Fi 或数据线负责"运货" | 把手机的音乐、导航、通话投到车机上 |
+| 频段共存 | Coexistence | 一条路上汽车和自行车分时通行 | 2.4GHz 上 Wi-Fi 与蓝牙轮流用天线，互相拖慢 |
+| 中心管理器 | CBCentralManager | 快递站站长 | 手机侧扫描、连接的总调度，被释放则连接全断 |
+| 就绪状态 | Powered-On | 站长到岗开门 | 只有到这个状态才允许发扫描、连接命令 |
 
 串起来就是一句话：**连上设备只是开始——数据按包确认、断开按状态机重连、固件靠 OTA 更新，三件事全靠"约定、校验、确认"三个词撑起来。**
 
@@ -78,7 +82,7 @@
 
 ### 1.3 本文范围
 
-本文只讲连接建立之后的工程实践：链路断了怎么办（第二章）、设备固件怎么升级（第三、四、五章）、怎么动手跑通一次（第六章）、出问题怎么排查（第七章）。示例语境是 OBD 诊断盒，机制对智能硬件、物联网设备通用。多台设备同时在线（2.9）、协议怎么设计（4.4–4.6）、不同手机和不同固件之间的差异（第十章）也在本文范围。
+本文只讲连接建立之后的工程实践：链路断了怎么办（第二章）、设备固件怎么升级（第三、四、五章）、怎么动手跑通一次（第六章）、出问题怎么排查（第七章）。示例语境是 OBD 诊断盒，机制对智能硬件、物联网设备通用。多台设备同时在线（2.9）、手机连着 CarPlay 时的影响（2.10）、协议怎么设计（4.4–4.6）、连接管理器的生命周期与时序这类疑难问题（7.8–7.15）、不同手机和不同固件之间的差异（第十章）也在本文范围。
 
 ---
 
@@ -200,6 +204,46 @@ session.handleDisconnect(error: error)      // 后面的逻辑全在 session 内
 - **OTA 一次只做一台**：升级期间链路基本被占满，多台同时升级只会一起变慢、一起超时。
 - **优先级**：车辆场景里和安全相关的连接优先，资源紧张时主动断开低优先级设备。
 - **后台**：App 进后台后系统对扫描和连接的限制更严，多设备后台保活见姊妹篇。
+
+### 2.10 手机连着 CarPlay 播放音乐，OBD 盒的连接会受影响吗
+
+**是什么**：CarPlay 是把 iPhone 的音乐、导航、通话投到车机屏幕上的功能；OBD（On-Board Diagnostics，车载诊断系统）盒插在方向盘下方的诊断接口取电，用 BLE 和 App 通信。车主上车后的常态是两件事同时发生：手机连着 CarPlay 放音乐，App 同时连着 OBD 盒读数据。
+
+**结论先说**：两条链路互相独立，CarPlay 不会把 App 的 BLE 连接挤掉，正常情况下 OBD 盒照常连、照常收数据。但"不断"不等于"不受影响"，要先分清 CarPlay 的形态，再看四个方面。
+
+**CarPlay 用的是哪条线**（Apple WWDC17 的说法）：
+
+| 形态 | 蓝牙的角色 | 音乐走哪条线 |
+|---|---|---|
+| 有线 CarPlay | 不参与传输 | USB 数据线 |
+| 无线 CarPlay，车机热点 5GHz | 只负责发现、配对和回连，走 iAP2 协议（苹果配件与 iOS 之间的私有通信协议） | Wi-Fi |
+| 无线 CarPlay，车机热点 2.4GHz | 同上，但会话建立后 iPhone 会通知车机断开与这台手机的蓝牙连接 | Wi-Fi |
+
+音乐的数据流走数据线或 Wi-Fi，从不上蓝牙；OBD 盒走的是 BLE。顺带一提，iPhone 上的 OBD 盒只能是 BLE：iOS 不向第三方 App 开放经典蓝牙的串口协议 SPP（Serial Port Profile，安卓 OBD 盒常用的那种），只有 MFi（Made for iPhone）认证配件例外。所以 OBD 连接和车机与手机之间的经典蓝牙连接不是同一类链路，Apple 的 CoreBluetooth 文档里也没有"连接 CarPlay 会影响外设连接"的规定。
+
+**要考虑的四个方面**：
+
+1. **频段共存（Coexistence，一条路上汽车和自行车分时通行）**。BLE、经典蓝牙和 2.4GHz Wi-Fi 都挤在 2.4GHz ISM 频段（Industrial, Scientific, Medical，免许可的公共频段），手机里它们共用同一套天线和射频，靠分时轮流发言。无线 CarPlay 的热点如果是 2.4GHz，音乐就是一股持续的 Wi-Fi 数据流，BLE 的连接事件被挤到夹缝里，表现为延迟抖动变大、吞吐下降、重传变多。Apple 因此要求：车机热点跑在 5GHz 才允许在 CarPlay 会话期间连接额外的蓝牙协议；跑在 2.4GHz 时，会话期间要关掉蓝牙以免干扰。这条规定管的是车机和手机之间那条蓝牙链路，手机自身的 BLE 会不会因此降速，官方没有写【待实测】。5GHz 与 BLE 频段不重叠，干扰基本可以排除。车机频段用 Wi-Fi 分析类 App 看车机热点即可；后装的无线 CarPlay 盒子不少只支持 2.4GHz，是重点测试对象。
+2. **连接数占用**。无线 CarPlay 的车机和手机之间有一条经典蓝牙配对关系，再加上 OBD 盒、耳机、胎压传感器，总数逼近 2.9 说的上限时会报 `connectionLimitReached`。经典蓝牙连接和 BLE 连接是否共用同一个上限，官方没有说明【待核验】，稳妥做法是按 2.9 在 App 层排队。
+3. **后台与锁屏，最容易踩的一个**。连着 CarPlay 时手机多半锁屏放在口袋或包里，App 处于后台。已建立的 BLE 连接不会因为进后台而断开，但 App 要收 notify、要在断线后重连，前提是 `Info.plist` 里声明了 `bluetooth-central` 后台模式：声明了，系统会在特征值更新、连接建立或断开时把 App 叫醒；没声明，App 被挂起后既收不到数据也没法重连，看上去就是"一上车就断"。后台状态下扫描还会变慢，重复广播被合并、扫描间隔被拉长，重连时更容易表现为"扫不到设备"，这也是 2.4 让你先用 `retrieveConnectedPeripherals` 再扫描的原因。后台细节见姊妹篇。
+4. **OTA 的时机**。App 在后台能跑的时间有限，几 MB 的固件在后台传输很容易被挂起而超时；再叠加第 1 点的频段争用，速度会进一步打折。OTA 一律在前台做，界面上提示用户停车后升级，行驶中不发起。
+
+**测试矩阵**：每种形态都要在真车上跑一遍，结果记进第十章的设备适配表。
+
+| 场景 | 怎么造 | 观察指标 |
+|---|---|---|
+| 有线 CarPlay + 音乐 | 数据线连车机，播放音乐 | 30 分钟内断连次数；notify 间隔是否稳定 |
+| 无线 CarPlay（5GHz）+ 音乐 | 车机热点 5GHz | 同上；OTA 吞吐对比未连 CarPlay 时 |
+| 无线 CarPlay（2.4GHz）+ 音乐 | 车机或后装盒子热点 2.4GHz | 重传次数、延迟抖动、OTA 吞吐 |
+| 锁屏放口袋 | 连上后锁屏 30 分钟 | 后台是否持续收数；熄火再点火后能否自动重连 |
+| 音乐中来电话 | CarPlay 通话中 | 通话期间 BLE 是否保持；挂断后是否需要重新订阅 |
+| 行驶中发起 OTA | CarPlay 播放中点升级 | 只验证"是否被正确拦截"，不在行驶中真做 |
+
+**工程上怎么做**：
+
+- 声明 `bluetooth-central` 后台模式；重连按 2.4 的三招和 2.5 的退避来写，不要为 CarPlay 场景另写一套逻辑。
+- 给每次断连打上环境标签：是否在后台、音频是否走车机。App 层没有直接查询"是否连着 CarPlay"的 API，可以通过 `AVAudioSession` 的输出线路变化通知（`routeChangeNotification`）间接推断【待核验】。
+- 车机 Wi-Fi 频段写进适配表；2.4GHz 的车型把窗口确认参数调小（见 7.6），用更多回执换稳定性。
 
 ---
 
@@ -472,7 +516,7 @@ Podfile 里加一行 `pod 'NordicDFU'` → 终端执行 `pod install` → 之后
 
 ## 七、常见报错与排查
 
-> 共同规律：连接类问题看回调链，传输类问题看确认回执，升级类问题看广播名和版本号。
+> 共同规律：连接类问题看回调链，传输类问题看确认回执，升级类问题看广播名和版本号，启动类问题看 state 和对象引用。
 
 ### 7.1 connect 发出去，一直没回调
 
@@ -582,6 +626,148 @@ Podfile 里加一行 `pod 'NordicDFU'` → 终端执行 `pod install` → 之后
 
 **预防**：升级失败上报必须带上"DFU 状态 + DFUError + 卡住时的进度"，只报一句"升级失败"没法排查；升级前的电量、存储、包完整性检查按 4.3 的清单执行。
 
+### 7.7 一上车（连上 CarPlay）OBD 盒就断
+
+**现象**：App 在车下连得好好的，手机一连上 CarPlay 放音乐，要么很快断连，要么不报错但数据不再更新；手机锁屏后尤其明显。
+
+**原理（新手版）**：更常见的原因不是 CarPlay 抢了蓝牙，而是手机锁屏进了口袋、App 退到后台被挂起（见 2.10 第 3 点）。另一类是车机无线 CarPlay 的热点跑在 2.4GHz，和 BLE 抢同一个频段，链路质量变差直到超时断开（见 2.10 第 1 点）。两者在日志里长得不一样：前者 App 根本没收到断连回调，因为被挂起了；后者回调里带着超时或链路错误。
+
+**怎么办**：
+1. 查 `Info.plist` 有没有 `bluetooth-central`。没有就加上，多数情况到这一步就解决了。
+2. 有后台模式仍然断，把手机放在车机上别锁屏再试：不锁屏正常，继续查后台（见姊妹篇）；不锁屏也断，转向查频段，看车机热点是不是 2.4GHz。
+3. 用 PacketLogger（见 8.4）抓一段 HCI 日志，看断开是谁发起的、原因码是什么，和 2.8 的"设备主动断开 error 为 nil"区分开。
+4. 确认没有同时连太多设备触发 `connectionLimitReached`（见 2.9）。
+
+**预防**：把 2.10 的测试矩阵纳入车型适配流程；`bluetooth-central` 后台模式作为工程配置检查项，和蓝牙权限声明一起核对。
+
+### 7.8 蓝牙还没就绪就发命令：控制台报 API MISUSE
+
+**现象**：App 一启动就调 `scanForPeripherals` 或 `connect`，设备永远扫不到；Xcode 控制台打出 `API MISUSE: can only accept this command while in the powered-on state`。
+
+**原理（新手版）**：`CBCentralManager`（中心管理器，手机这边负责扫描和连接的总调度）创建出来的那一刻还没"上班"，它要先去问系统蓝牙的状态，结果通过 `centralManagerDidUpdateState(_:)` 回调告知。只有 `state == .poweredOn` 才能发命令，之前的调用一律被丢弃——没有报错弹窗，只有控制台一行警告，所以很容易漏看。
+
+**怎么办**：所有扫描、连接、取回设备的调用前先看 `central.state`；没就绪就把请求记下来，在 `centralManagerDidUpdateState` 里补发。各状态值的含义见 8.6。
+
+```swift
+final class BleCenter: NSObject, CBCentralManagerDelegate {
+    private var central: CBCentralManager!      // 必须是属性，不能是局部变量（见 7.9）
+    private var pendingScan = false
+
+    override init() {
+        super.init()
+        central = CBCentralManager(delegate: self, queue: nil)  // 此时 state 还没就绪
+    }
+
+    func scan() {
+        guard central.state == .poweredOn else { pendingScan = true; return }  // 没就绪先记账
+        startScan()
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        guard central.state == .poweredOn else { return }
+        if pendingScan { pendingScan = false; startScan() }     // 就绪后补发
+    }
+}
+```
+
+**预防**：把 `central` 和"状态门禁"收进一个连接管理器，业务代码只调它的方法，不直接碰 `CBCentralManager`。
+
+### 7.9 CBCentralManager 被释放：连着的设备全部断开
+
+**现象**：连接建立后过一会儿，所有设备同时断开，而 App 这边一个断连回调都收不到；或者把连接代码搬进一个函数之后就再也没连上过。
+
+**原理（新手版）**：`CBCentralManager` 是个普通对象，没人引用它时就会被内存管理回收（ARC，自动引用计数，没人用的对象自动销毁）。它一走，由它发起的连接全部作废。Apple 的文档也写明：`CBPeripheral` 对象被释放时，会隐式调用 `cancelPeripheralConnection(_:)`。最常踩的写法是在函数里写 `let central = CBCentralManager(...)`，函数一返回，对象就没了。
+
+**怎么办**：`CBCentralManager` 和所有在用的 `CBPeripheral` 都交给长生命周期的对象持有（2.9 的 session 字典就是现成的容器）；全局只建一个 `central`，不要每次扫描都新建。
+
+**预防**：连接管理器做成单例或由 App 生命周期对象持有；代码评审时搜一遍 `CBCentralManager(` ，出现两次以上就要问为什么。
+
+### 7.10 后台线程刷 UI：偶现崩溃或界面不刷新
+
+**现象**：日志里出现 `This application is modifying the autolayout engine from a background thread` 一类的崩溃；或者数据到了、界面偶尔不更新。
+
+**原理（新手版）**：回调在哪个线程上跑，取决于创建 `CBCentralManager` 时传的 `queue` 参数。传 `nil` 走主队列，这时回调里刷 UI 没问题；一旦为了"不卡界面"传了后台队列，回调就在后台线程执行，而 UI 只能在主线程改。
+
+**怎么办**：两条路选一条，别混着来。要么 `queue` 传 `nil`，回调都在主线程，重活（拼帧、写库）自己切到后台；要么 `queue` 传后台队列，所有状态机逻辑都在这同一个队列上跑，只有改 UI 的那几行切回主线程。第二条路更好，串行队列天然保证状态机不会被两个回调同时改。
+
+**预防**：session 里的状态变量只在一条队列上读写，规则写在连接管理器的注释第一行。
+
+### 7.11 蓝牙权限被拒：state 是 unauthorized
+
+**现象**：`state == .unauthorized`，扫描和连接都静默无效；用户第一次打开 App 时点了"不允许"。
+
+**原理（新手版）**：iOS 13 起，App 第一次创建 `CBCentralManager` 时系统会弹窗问用户是否允许使用蓝牙，依据就是 `Info.plist` 里的 `NSBluetoothAlwaysUsageDescription`。用户拒绝后，所有蓝牙 API 都能调用但什么都不发生。
+
+**怎么办**：在 `centralManagerDidUpdateState` 里对 `.unauthorized` 单独分支，界面提示用户去 iPhone 设置 → 隐私与安全性 → 蓝牙 里打开；用户改完权限回到 App 时系统可能已经把 App 重启过了【待核验】，所以启动流程要能在任何状态下重新走一遍。
+
+**预防**：权限用途文案写清楚具体场景（"连接 OBD 盒读取车辆数据"），拒绝率会低很多；`unauthorized` 当成一等公民的 UI 状态来设计，别只处理成功路径。
+
+### 7.12 明明在广播却扫不到：过滤的服务 UUID 不在广播里
+
+**现象**：用 nRF Connect 能看到设备，自己的 App 用 `scanForPeripherals(withServices:)` 扫不到。
+
+**原理（新手版）**：`withServices:` 的过滤规则是"广播包里的服务列表包含这个 UUID"。设备广播包只有 31 字节，空间不够时固件会不把服务 UUID 放进去，或者只放一部分；这时按服务过滤就匹配不上。能扫到的前提是 UUID 出现在广播里，而不是设备连接后有没有这个服务。
+
+**怎么办**：先传 `nil` 不过滤扫一遍，确认设备能出现；再看它的广播数据（nRF Connect 里能看）有没有目标服务 UUID。没有的话，要么请硬件把 UUID 加进广播，要么改成按广播名（`kCBAdvDataLocalName`）或厂商数据（`kCBAdvDataManufacturerData`，广播包里留给厂商自定义的字段）过滤。扫描相关的更多限制见姊妹篇。
+
+**预防**：扫描过滤条件写进设备适配表，和硬件约定哪些字段必须出现在广播里。
+
+### 7.13 peripheral.name 是空的，或者还是旧名字
+
+**现象**：`peripheral.name` 返回 `nil`；或者设备改了名字，App 里显示的还是旧的。
+
+**原理（新手版）**：设备有两个名字：广播名（写在广播包里的 Local Name）和 GAP 名（连上后从设备信息表里读出来的名字）。`peripheral.name` 优先返回 GAP 名，而且 iOS 会缓存它；设备没连过时可能两边都拿不到，于是是 `nil`。设备改名后，缓存里的旧名字还会留一阵子。
+
+**怎么办**：要"实时"的广播名，从 `didDiscover` 回调的 `advertisementData` 里取 `kCBAdvDataLocalName`，并且要容忍它是 `nil`（名字放在扫描响应包里时，第一次回调可能不带）；要 GAP 名，连接后读 Device Information 服务里的名字特征。两边都取不到就显示"`identifier` 的前几位"这类兜底文案。
+
+**预防**：界面显示名统一走一个 `displayName(for:)` 函数，按"广播名 → GAP 名 → 兜底"的顺序取，不要在业务代码里直接读 `.name`。
+
+### 7.14 刚连上就写数据：服务还没发现就读写
+
+**现象**：`didConnect` 回调里直接 `writeValue`，报 "Characteristic not found" 或者写入没反应；有时好有时坏，取决于手机快慢。
+
+**原理（新手版）**：`didConnect` 只代表链路通了，这时候 `peripheral.services` 还是空的，服务和特征要一层层"发现"出来；订阅通知又要在特征发现之后、并且要等订阅成功的回调才算数。四步之间每一步都是异步的，上一步的回调没回来就走下一步，就是时序竞态（Race Condition，两个异步事件谁先到不确定导致的错误）。手机快的时候碰巧对，慢的时候就错，所以表现为"偶现"。
+
+**怎么办**：把连接后的流程写成一条固定的回调链，每一步只在上一步的回调里发起下一步：
+
+```swift
+func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+    peripheral.delegate = self
+    state = .connected                                  // 链路通了，但还不能读写
+    peripheral.discoverServices([serviceUUID])          // 传 nil 会发现全部服务，明显更慢
+}
+
+func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+    guard let service = peripheral.services?.first else { return }
+    peripheral.discoverCharacteristics([txUUID, rxUUID], for: service)
+}
+
+func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+    guard let rx = service.characteristics?.first(where: { $0.uuid == rxUUID }) else { return }
+    peripheral.setNotifyValue(true, for: rx)            // 订阅也是异步的
+}
+
+func peripheral(_ peripheral: CBPeripheral,
+                didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+    guard error == nil, characteristic.isNotifying else { return }
+    session.markReady()                                 // 到这里业务层才允许发第一条指令
+}
+```
+
+Xcode 自带的 Thread Sanitizer（检查线程问题的工具，Product → Scheme → Edit Scheme → Diagnostics 里勾选）能抓到一部分竞态。iOS 15 起 CoreBluetooth 提供了 async/await 版本的接口，可以把这条回调链写成顺序代码【待核验：各方法的可用版本以官方文档为准】。
+
+**预防**：这条链封装成 7.3 说的 `setupSession`，首次连接和每次重连都走它；业务层只认 `markReady` 之后的 `ready` 状态，不认 `connected`。
+
+### 7.15 状态显示已连接，却很久收不到数据：假连接与心跳
+
+**现象**：界面还是"已连接"，但数据已经几分钟没更新；车辆熄火、设备掉电时最常见。
+
+**原理（新手版）**：链路断了，手机侧要等到底层超时才会知道并回调断开，这段时间里 App 看到的 `state` 仍是 `.connected`。如果设备平时就很久才推一条数据，App 就分不清"设备没话说"和"设备已经走了"。
+
+**怎么办**：App 层加心跳（Heartbeat，定时发一条"还在吗"、等对方回"在"的小消息）：每 10–30 秒发一次，连续 2–3 次没回复就主动 `cancelPeripheralConnection`，按 2.3 的意外断开流程处理。心跳间隔要大于设备的连接间隔，否则只会增加链路负担。
+
+**预防**：心跳逻辑放进 session，和重连退避共用同一套状态机；"最后一条数据的时间戳"在界面上显示出来，用户比日志更早发现问题。
+
 ---
 
 ## 八、高频速查表
@@ -651,6 +837,28 @@ CBError 整个域描述的都是 iOS 系统侧的状态，不是外设的状态�
 
 出现 `insufficientAuthentication` 或 `insufficientEncryption` 时的通用处理：把"忽略此设备"再重新配对做成用户可点的引导，比让用户自己摸索设置页有效得多。
 
+### 8.6 CBCentralManager.state 状态表
+
+创建 `CBCentralManager` 之后先等 `centralManagerDidUpdateState`，再按 `state` 分支；只有 `.poweredOn` 时才允许发扫描、连接命令（见 7.8）。
+
+| 状态 | 含义 | App 该做什么 |
+|---|---|---|
+| `.unknown` | 刚创建，状态还没确定 | 什么都不做，等下一次回调 |
+| `.resetting` | 与系统蓝牙服务的连接瞬间中断，状态马上会更新 | 什么都不做，等下一次回调 |
+| `.unsupported` | 这台设备不支持 BLE（如老机型） | 界面提示不支持，不再初始化蓝牙 |
+| `.unauthorized` | 用户拒绝了蓝牙权限 | 引导去设置打开（见 7.11） |
+| `.poweredOff` | 蓝牙开关是关的 | 提示打开蓝牙；用户打开后会再收到 `.poweredOn` |
+| `.poweredOn` | 就绪 | 补发等就绪期间记下的请求（见 7.8） |
+
+### 8.7 连接后四步链：每一步只在上一步的回调里发起
+
+```
+didConnect → discoverServices → didDiscoverServices
+          → discoverCharacteristics → didDiscoverCharacteristics
+          → setNotifyValue → didUpdateNotificationState(isNotifying == true)
+          → markReady，业务层才能发第一条指令（见 7.14）
+```
+
 ---
 
 ## 九、踩坑清单
@@ -672,6 +880,13 @@ CBError 整个域描述的都是 iOS 系统侧的状态，不是外设的状态�
 15. 多设备共用一份状态和重试计数——A 断连把 B 的状态改掉，并发问题几乎都出在这（见 2.9）。
 16. 把 MTU、连接间隔写死在代码里——换台手机或升级系统就变，一律运行时读取（见 3.4、4.4）。
 17. 只靠 error 是不是 nil 判断断开是谁发起的——设备主动断开可能也报 nil，自己记标记（见 2.8）。
+18. 没声明 `bluetooth-central` 后台模式就上车测——手机锁屏后 App 被挂起，误以为是 CarPlay 抢了蓝牙（见 2.10、7.7）。
+19. 只在"没连 CarPlay、手机亮屏"的条件下测 BLE——上车后最真实的场景反而没测到，2.4GHz 热点的车型问题最多（见 2.10）。
+20. 创建 `CBCentralManager` 后不等 `poweredOn` 就扫描——调用被静默丢弃，只有控制台一行 API MISUSE（见 7.8）。
+21. 把 `CBCentralManager` 写成函数里的局部变量——函数一返回对象被回收，所有连接作废（见 7.9）。
+22. `didConnect` 里直接读写特征——服务还没发现，时序竞态导致偶现失败（见 7.14）。
+23. 只凭 `state == .connected` 就显示"已连接"——设备掉电后链路超时前的空窗期，界面在骗人；加心跳（见 7.15）。
+24. 按服务 UUID 过滤扫描，却没确认设备把它放进广播包——设备在广播，App 永远扫不到（见 7.12）。
 
 ---
 
@@ -689,9 +904,10 @@ CBError 整个域描述的都是 iOS 系统侧的状态，不是外设的状态�
 | 固件版本参差 | 存量设备的固件版本五花八门，新指令旧固件不认 | 能力协商，按版本分支（见 4.6） |
 | 设备端连接参数不合规 | 固件请求的连接间隔不满足 Apple 规则，被拒绝后维持原间隔，OTA 慢 | 请硬件按 QA1931 调整参数（见 4.4） |
 | 2.4GHz 干扰 | 车内 Wi-Fi、热点和 BLE 同频，丢包、CRC 错增多 | 协议层靠重传和 CRC 兜底；OTA 时让设备尽量靠近手机 |
+| 手机同时连着 CarPlay | 无线 CarPlay 热点为 2.4GHz 时 BLE 延迟、重传增加；手机锁屏后 App 进后台收不到数据 | 声明 `bluetooth-central`；按 2.10 的矩阵在目标车型实测；OTA 只在前台做 |
 | 后台与状态恢复 | 进后台后扫描和连接被限制，App 被杀后连接丢失 | 见姊妹篇的后台与状态恢复章节 |
 
-**建议维护一张设备适配表**：每接入一款设备、每换一台测试手机，记下协商出的 MTU、连接间隔、设备主动断开时 error 的取值（2.8）、是否实现 Service Changed。排查兼容性问题时，这张表比任何文档都快。
+**建议维护一张设备适配表**：每接入一款设备、每换一台测试手机，记下协商出的 MTU、连接间隔、设备主动断开时 error 的取值（2.8）、是否实现 Service Changed、车机 CarPlay 类型与热点频段（2.10）。排查兼容性问题时，这张表比任何文档都快。
 
 ---
 
@@ -706,6 +922,9 @@ CBError 整个域描述的都是 iOS 系统侧的状态，不是外设的状态�
 | 看系统蓝牙日志 | Console.app → 左侧选 iPhone → 过滤 `bluetoothd` | 连接失败原因、链路线索 |
 | 模拟意外断连 | 设备断电 / 走出范围 / 设置里关蓝牙 | 分层复现，别用 Xcode 调试器连着测 |
 | 模拟升级中断 | 传输 50% 时拔设备 / 强杀 App | 验证恢复流程是否走通 |
+| 检查蓝牙权限 | iPhone 设置 → 隐私与安全性 → 蓝牙 → 找到 App | 拒绝过的话在这里重新打开（见 7.11） |
+| 看扫描过滤为什么没匹配 | nRF Connect → 设备详情 → Advertisement data | 看服务 UUID 是否在广播包里（见 7.12） |
+| 查时序竞态 | Xcode → Product → Scheme → Edit Scheme → Diagnostics → 勾选 Thread Sanitizer | 真机跑一遍连接流程（见 7.14） |
 
 **排障"动手顺序"速查**：
 
@@ -729,6 +948,15 @@ CBError 整个域描述的都是 iOS 系统侧的状态，不是外设的状态�
 - [Best Practices for Interacting with a Remote Peripheral Device](https://developer.apple.com/library/archive/documentation/NetworkingInternetWeb/Conceptual/CoreBluetooth_concepts/BestPracticesForInteractingWithARemotePeripheralDevice/BestPracticesForInteractingWithARemotePeripheralDevice.html)（重连三招）
 - [Core Bluetooth Background Processing for iOS Apps](https://developer.apple.com/library/archive/documentation/NetworkingInternetWeb/Conceptual/CoreBluetooth_concepts/CoreBluetoothBackgroundProcessingForIOSApps/PerformingTasksWhileYourAppIsInTheBackground.html)（恢复后从 discoverServices 重新开始）
 - [Apple Bluetooth 工具页](https://developer.apple.com/bluetooth/)（PacketLogger 随 Additional Tools for Xcode 分发）
+- [WWDC17：开发无线 CarPlay 车载系统](https://developer.apple.com/cn/videos/play/wwdc2017/717/)（蓝牙只负责发现与重连；音频视频走 Wi-Fi；热点 5GHz 才允许会话期间连接额外蓝牙协议；见 2.10）
+- [Apple 支持：如果你的 iPhone 无法连接到 CarPlay 车载](https://support.apple.com/zh-cn/105109)（无线 CarPlay 需同时打开蓝牙与无线局域网；动态内容以此为准）
+- [Apple 开发者论坛：Is SPP supported on iOS](https://developer.apple.com/forums/thread/95083)（第三方 App 不能用经典蓝牙 SPP，只能用 BLE 或 MFi；见 2.10）
+- [CBCentralManager init(delegate:queue:options:)](https://developer.apple.com/documentation/corebluetooth/cbcentralmanager/init(delegate:queue:options:))（queue 传 nil 回调走主队列；见 7.10）
+- [connect(_:options:)](https://developer.apple.com/documentation/corebluetooth/cbcentralmanager/connect(_:options:))（连接请求不会超时；释放 CBPeripheral 等同取消连接；见 2.6、7.9）
+- [discoverServices(_:)](https://developer.apple.com/documentation/corebluetooth/cbperipheral/discoverservices(_:))（传 nil 发现全部服务明显更慢；见 7.14）
+- [CBPeripheral.name](https://developer.apple.com/documentation/corebluetooth/cbperipheral/name)（广播名与 GAP 名的区别；见 7.13）
+- [Apple 开发者论坛：peripheral.name vs advertisementData](https://developer.apple.com/forums/thread/72343)（name 属性的缓存行为；见 7.13）
+- [Punch Through：iOS BLE Scanning Guide](https://punchthrough.com/ios-ble-scanning-guide/)（按服务 UUID 过滤要求 UUID 出现在广播里；见 7.12）
 - [Nordic IOS-DFU-Library（GitHub）](https://github.com/NordicSemiconductor/IOS-DFU-Library)（pod 'NordicDFU'；nRF51/52 兼容范围；Service Changed 要求；MAC +1 行为）
 - [NordicDFU 官方文档](https://nordicsemi.github.io/IOS-DFU-Library/documentation/nordicdfu)（DFUFirmware / DFUServiceInitiator / 三个 delegate 的用法）
 - [nRF Connect Device Manager（GitHub）](https://github.com/nordicsemi/IOS-nRF-Connect-Device-Manager/)（NCS / MCUboot 设备的升级库，与 NordicDFU 适用范围不同）
