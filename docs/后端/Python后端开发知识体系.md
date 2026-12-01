@@ -756,7 +756,7 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --workers 4
 | 装 VS Code + Python 扩展 | 扩展面板搜 Python | 见 2.4 |
 | （国内）配置 pip 镜像 | 见 2.3 | 可选 |
 | **注册模型平台 + 充值 + 建 API Key** | <https://platform.deepseek.com/> | **唯一付费项**：按 token 计费，调试期小额即可，价格以官方页为准；Key 存环境变量（见 5.1） |
-| 阅读配套文档 | 仓库 docs/agent/、docs/前端/ | Agent 细节与 App 端协议 |
+| 阅读配套文档 | 仓库 docs/AI/、docs/前端/ | Agent 细节与 App 端协议 |
 
 ### 9.2 第 1 步：FastAPI 手感线（对应第四章）
 
@@ -990,6 +990,6 @@ Error code: 402 - Insufficient Balance
 
 **仓库内配套文档**
 
-- 《Agent服务核心设计与实现知识体系》：docs/agent/（循环安全阀、工具系统、记忆、WebSocket 服务化、评估观测）
+- 《Agent服务核心设计与实现知识体系》：docs/AI/（循环安全阀、工具系统、记忆、WebSocket 服务化、评估观测）
 - 《业务API工具化对接知识体系》：docs/后端/（工具封装约定）
 - 《Flutter聊天窗口与Agent接入知识体系》：docs/前端/（消息协议前端视角、卡片渲染、断线重连）

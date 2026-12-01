@@ -94,8 +94,9 @@ docs/                                # 本仓库 skill 产出的知识文档（�
 │   ├── Flutter聊天窗口与Agent接入知识体系.md   # 当前项目（Flutter 跨端）：WebSocket / 流式渲染 / 卡片
 │   ├── iOS项目从0到1知识体系.md        # 新项目启动：行动顺序 / 选型 / 排期 / 国内合规 / SOP
 │   └── iOS*.md                        # 其余 iOS 项目知识沉淀（7 篇）
-├── agent/                             # Agent 服务（Python + FastAPI）
-│   └── Agent服务核心设计与实现知识体系.md       # 核心循环 / 工具系统 / DeepSeek / 记忆系统 / SOP
+├── AI/                                # AI 方向
+│   ├── Agent服务核心设计与实现知识体系.md       # Agent 服务（Python + FastAPI）：核心循环 / 工具系统 / DeepSeek / 记忆系统 / SOP
+│   └── AI初级工作上手知识体系.md         # 数据清洗 / 标注 / 质检 / 评测集 / 知识库整理 / SOP
 └── 后端/                              # 业务接口侧
     └── 业务API工具化对接知识体系.md             # OBD / 知识库 RAG / 商城的工具化契约
 ```
