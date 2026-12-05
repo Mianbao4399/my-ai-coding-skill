@@ -1,8 +1,8 @@
 # iOS 蓝牙设备连接与 OTA 固件升级知识体系（新手友好版）
 
-> 覆盖：蓝牙（BLE）连接后的工程实践 / 断开与重连状态机 / 指数退避 / 多设备并发 / 与 CarPlay 共存 / OTA 固件升级全流程 / 与硬件配合的协议约定、吞吐量与拆帧 / Nordic DFU 库集成 / 升级后连不上的四层排查 / 最小可跑 DFU 升级 SOP / 排障与速查 / 兼容性清单
+> 覆盖：经典蓝牙与 BLE 的区别 / 描述文件（A2DP、HFP）/ 字节与十六进制 / 字节序（大端、小端）/ iOS 开放给 App 的通道与框架选型 / 后台模式与状态恢复 / GATT 四层与 UUID / 特征值的格式与查看 / identifier 与重连 / 蓝牙（BLE）连接后的工程实践 / 断开与重连状态机 / 指数退避 / 多设备并发 / 与 CarPlay 共存 / OTA 固件升级全流程 / 与硬件配合的协议约定、吞吐量与拆帧 / Nordic DFU 库集成 / 升级后连不上的四层排查 / 最小可跑 DFU 升级 SOP / 排障与速查 / 兼容性清单
 > 阅读方式：每个概念先讲"是什么（带比喻）"，再讲"为什么需要它"，最后讲"怎么用 / 怎么排查"。专业名词首次出现均做中英对照，并给一句大白话。
-> 信息核验日期：2026-12-01。动态信息（库版本、工具下载入口）以官方页面为准，文末附链接。文中标【待实测】【待核验】的是尚未取得权威来源确认的经验性结论，动手前请自行验证。
+> 信息核验日期：2026-12-06（GATT 结构、特征值、identifier 相关条目）；2026-12-05（蓝牙体系、描述文件、框架选型、后台模式、字节序条目）；其余条目核验于 2026-12-01。动态信息（库版本、工具下载入口）以官方页面为准，文末附链接。文中标【待实测】【待核验】的是尚未取得权威来源确认的经验性结论，动手前请自行验证。
 > 姊妹篇：广播、扫描、系统唤醒与后台状态恢复，见《iOS 数字车钥匙与蓝牙远程唤醒知识体系》。
 
 ---
@@ -55,6 +55,20 @@
 | 频段共存 | Coexistence | 一条路上汽车和自行车分时通行 | 2.4GHz 上 Wi-Fi 与蓝牙轮流用天线，互相拖慢 |
 | 中心管理器 | CBCentralManager | 快递站站长 | 手机侧扫描、连接的总调度，被释放则连接全断 |
 | 就绪状态 | Powered-On | 站长到岗开门 | 只有到这个状态才允许发扫描、连接命令 |
+| 经典蓝牙 | BR/EDR（Basic Rate / Enhanced Data Rate） | 货运专线：运量大、车一直开着 | 耳机、车机这类音频设备的通道 |
+| 低功耗蓝牙 | BLE（Bluetooth Low Energy） | 骑车送小件：每趟带得少，但随叫随到、省电 | 智能硬件和 App 之间的主通道，本文代码都基于它 |
+| 描述文件 | Profile | 岗位职责说明书：规定一类设备之间怎么配合 | A2DP、HFP、SPP 各管一摊 |
+| 双模设备 | Dual-mode Device | 一台设备装了两条线路 | 音频走经典蓝牙，数据走 BLE |
+| 后台模式 | Background Mode（`bluetooth-central`） | 给 App 办的夜间通行证 | 没有它，锁屏后收不到蓝牙事件 |
+| 状态恢复 | State Restoration | 保安代收快递，货到了再叫你 | App 被系统杀掉后，仍能被蓝牙事件重新拉起 |
+| 字节 | Byte | 一个只能装 0–255 的小格子 | 8 个二进制位，写成两位十六进制；蓝牙收发数据的基本单位 |
+| 十六进制 | Hexadecimal | 逢十六进一的记数法 | 用 0–9、A–F 写字节，`0x12` 就是一个字节 |
+| 高字节 / 低字节 | Most / Least Significant Byte | 十进制里的千位 / 个位 | 多字节的数里权重大 / 小的那个字节 |
+| 字节序 | Endianness | 排队上车：谁先发 | 大端高字节先发，小端低字节先发 |
+| 特征值 | Characteristic Value | 房间里此刻装的东西 | 一个字节数组，每次读写都可能不同 |
+| 识别码 | UUID（Universally Unique Identifier） | 门牌号 | 标识某个服务或特征，说明"这是哪个数据项" |
+| 设备标识 | identifier | 系统发给每台外设的编号 | App 凭它在本机重连，不是 MAC 地址 |
+| MAC 地址 | MAC Address | 设备的身份证号 | 设备的硬件地址；iOS 不开放给 App |
 
 串起来就是一句话：**连上设备只是开始——数据按包确认、断开按状态机重连、固件靠 OTA 更新，三件事全靠"约定、校验、确认"三个词撑起来。**
 
@@ -80,9 +94,183 @@
 
 苹果官方文档对断开回调的描述里有一句容易被忽略的话：连接断开后，设备的所有服务、特征、描述符都会失效（invalidated）。翻译成大白话：**每次断连，快递员的地址本就作废了**。重连成功不代表一切照旧——服务要重新发现、通知要重新订阅，这决定了后面所有重连代码的写法。
 
-### 1.3 本文范围
+### 1.3 蓝牙其实有两套：经典蓝牙与 BLE
 
-本文只讲连接建立之后的工程实践：链路断了怎么办（第二章）、设备固件怎么升级（第三、四、五章）、怎么动手跑通一次（第六章）、出问题怎么排查（第七章）。示例语境是 OBD 诊断盒，机制对智能硬件、物联网设备通用。多台设备同时在线（2.9）、手机连着 CarPlay 时的影响（2.10）、协议怎么设计（4.4–4.6）、连接管理器的生命周期与时序这类疑难问题（7.8–7.15）、不同手机和不同固件之间的差异（第十章）也在本文范围。
+**是什么**："蓝牙"这个名字底下装着两套互不兼容的无线电和协议。一套叫经典蓝牙 Classic Bluetooth，规范里写作 BR/EDR（Basic Rate / Enhanced Data Rate，基本速率/增强数据速率），从蓝牙 1.0 就有，带宽大、连接持续、耗电也大，天生适合传音频；另一套叫低功耗蓝牙 BLE（Bluetooth Low Energy），蓝牙 4.0 起加入，每次只发很小的数据包、发完就歇，省电但带宽低。拿送货打比方：经典蓝牙是货运专线，运量大、车一直开着；BLE 是骑车送小件，每趟带得少，但随叫随到、便宜。
+
+**为什么需要**：两套互不兼容，意味着设备选哪一套，直接决定了 App 这边能做什么、要写多少代码。iPhone 两套都支持；第三方 App 能碰到哪一套，见 1.5。
+
+| | 经典蓝牙 BR/EDR | BLE |
+|---|---|---|
+| 出现于 | 蓝牙 1.0 | 蓝牙 4.0 |
+| 擅长 | 持续的数据流，主要是音频 | 小数据包、间歇发送 |
+| 带宽与功耗 | 带宽高、耗电大 | 带宽低（估算见 4.4）、耗电小 |
+| 数据怎么组织 | 按描述文件的规定走：A2DP、HFP、SPP（见 1.4） | 统一按 GATT：服务、特征（见 1.1 第 ③ 步） |
+| 连接怎么建立 | 用户在"设置 → 蓝牙"里配对 | App 用 CoreBluetooth 扫描、连接 |
+| 典型设备 | 耳机、音箱、车机、老式串口模块 | 手环、传感器、OBD 盒、各类智能硬件 |
+| iOS 侧谁在管 | 系统接管 | App 自己写代码 |
+
+**双模设备**（Dual-mode Device）同时装了两套：不少耳机、车机的音频走经典蓝牙，App 的配置和固件升级走 BLE。OBD 盒这类要和 App 交换数据的设备，绝大多数是 BLE 设备。
+
+音频也有走低功耗蓝牙的方案：LE Audio（低功耗音频）是蓝牙 5.2 起的标准，使用 LC3 编码，不在本文范围。
+
+### 1.4 描述文件 Profile：A2DP、HFP 是什么
+
+**是什么**：描述文件 Profile（Apple 中文文档的译法，不少资料也叫"配置文件"）相当于"岗位职责说明书"——规定某一类设备之间怎么配合，比如"手机放音乐、耳机收"要遵守什么。经典蓝牙的功能几乎都以描述文件的形式定义。拿到硬件规格书，看到 A2DP、HFP 这些缩写，指的都是它。
+
+| 描述文件 | 全称 | 管什么 | 特点 |
+|---|---|---|---|
+| **A2DP** | Advanced Audio Distribution Profile，高级音频分发描述文件 | 单向传输高品质立体声音乐（手机 → 耳机） | 带宽高、音质好；只有去路没有回程，不能用来通话 |
+| **HFP** | Hands-Free Profile，免提描述文件 | 通话：双向传语音，附带接听、挂断、调音量等控制 | 带宽低（窄带 8 kHz、宽带 16 kHz 采样），音质明显不如 A2DP |
+| **AVRCP** | Audio/Video Remote Control Profile，音视频遥控描述文件 | 用耳机按键控制手机：播放、暂停、切歌、显示曲目信息 | 几乎总是和 A2DP 搭配出现 |
+| **SPP** | Serial Port Profile，串口描述文件 | 把蓝牙当成一根串口线收发字节，底层走 RFCOMM（Radio Frequency Communication，经典蓝牙上模拟串口的协议层） | 安卓设备的常见做法；iOS 不向第三方 App 开放（见 1.5） |
+| **HID** | Human Interface Device，人机接口设备 | 键盘、游戏手柄 | 由系统接管 |
+| **GATT** | Generic Attribute Profile，通用属性描述文件 | BLE 的数据组织方式：服务、特征 | 属于 BLE 这一套，也可以跑在经典链路上（见 1.5） |
+
+**为什么需要**：打电话时耳机音质会突然变差，就是因为链路从 A2DP 切到了 HFP——通话需要麦克风这条回传通道，只有 HFP 提供。
+
+**怎么用**：这一节的用处是读规格书时分清"哪些归系统管、哪些归我写"。A2DP、HFP、AVRCP 在 iPhone 上由系统实现，App 不写任何蓝牙代码；iPhone 支持的描述文件清单见文末的 Apple 支持页面，清单里没有 SPP。唯一沾边的情况是 App 自己要播音频：用 MediaPlayer 框架的 `MPNowPlayingInfoCenter`（把曲目信息提供给锁屏和耳机显示）和 `MPRemoteCommandCenter`（接收耳机按键），它们属于播放器逻辑，不属于蓝牙逻辑。
+
+### 1.5 iOS 给 App 开了哪几扇门：框架选型
+
+**是什么**：两套蓝牙、一堆描述文件，到了 iOS 上并不是想用哪个就写哪个。苹果把它们分成三类：系统自己管的、开放给所有 App 的、只给认证配件的。
+
+| 设备的能力 | iOS 上谁来做 | 框架 / 入口 | 你要写什么 |
+|---|---|---|---|
+| BLE（GATT） | App | CoreBluetooth | 扫描、连接、发现服务、读写、订阅——本文的全部内容 |
+| 经典蓝牙设备，固件带 GATT 服务 | App（iOS 13 起） | 同一个 CoreBluetooth | API 和 BLE 完全一样，连接入口不同，见下文 |
+| 音频：A2DP、HFP、AVRCP | 系统 | 用户在"设置 → 蓝牙"里配对 | 不写蓝牙代码；App 播放音频时按普通音频 App 处理 |
+| 串口：SPP / RFCOMM | 不开放 | 无 | 写不了；设备需要另加 BLE（见 7.16） |
+| MFi 认证配件（iAP2 协议） | App | ExternalAccessory | 按配件厂商的协议文档收发数据；配件须加入 MFi 计划 |
+
+**结论**：要做的是和设备交换数据——读故障码、发指令、OTA——写 CoreBluetooth 就够了，绝大多数情况下设备走的是 BLE。这条结论有三处边界要知道。
+
+1. **经典蓝牙能碰到的只有一条窄路。** iOS 13 起 Core Bluetooth 支持"跑在经典链路上的 GATT"（GATT over BR/EDR）：设备固件把 GATT 服务表放在经典蓝牙这一侧，App 就能用和 BLE 一模一样的 `CBPeripheral` API 发现服务、读写特征。SPP 那种不经过 GATT 的串口仍然不开放。实际产品里走这条路的设备很少，规格书写着"经典蓝牙"时，先问硬件一句"固件有没有 GATT 服务"。
+2. **A2DP、HFP 这类功能 App 写不了，也不用写。** 配对、连接、音频切换全由系统完成，App 没有让某台耳机连上或断开的接口。
+3. **MFi 配件走另一套框架。** ExternalAccessory 用来和 MFi（Made for iPhone）认证配件通信，配件通过闪电接口或蓝牙连接。只使用 iOS 支持的标准描述文件、或只使用 BLE 的配件不属于 MFi 计划，普通 BLE 设备不需要认证。
+
+**经典链路上的 GATT 怎么连**：经典设备的发现和配对由用户在"设置 → 蓝牙"里完成，App 不经手扫描，改用连接事件接上。
+
+```swift
+// 登记：系统连上的设备带着这个服务 UUID 时，通知我
+central.registerForConnectionEvents(options: [.serviceUUIDs: [dfuServiceUUID]])
+
+func centralManager(_ central: CBCentralManager,
+                    connectionEventDidOccur event: CBConnectionEvent,
+                    for peripheral: CBPeripheral) {
+    if event == .peerConnected { central.connect(peripheral) }   // 之后和 BLE 完全一样
+}
+```
+
+已经配过对的设备，App 在前台时也可以直接对它 `connect`。
+
+**双模设备的一个便利**：iOS 13 起采用 CTKD（Cross-Transport Key Derivation，跨传输密钥派生——配对一次，两种链路共用密钥），支持它的双模设备在"设置 → 蓝牙"里只显示一个条目，App 看到的也是一个 `CBPeripheral`。`connect` 时传 `CBConnectPeripheralOptionEnableTransportBridgingKey: true`，系统会在 BLE 连上后顺带把这台设备的 A2DP、HFP、AVRCP 也连起来，做音箱类 App 时省很多事。
+
+### 1.6 后台模式与状态恢复：锁屏之后还能不能收数据
+
+**是什么**：后台模式 Background Mode 是向系统申请的"夜间通行证"。没申请的 App 一退到后台很快就被挂起（Suspended，冻结起来不执行代码），蓝牙事件统统收不到；申请了 `bluetooth-central`，系统会在蓝牙事件到来时把 App 叫醒。状态恢复 State Restoration 再往前走一步：App 已经被系统杀掉，只要蓝牙事件发生，系统还能把它重新拉起来。
+
+**为什么需要**：车内场景手机几乎永远锁屏放在口袋里。2.10 第 3 点说的"一上车就断"，根因多半是没开后台模式；而 App 在后台待久了被系统回收，没有状态恢复的话扫描和连接全部丢失，回到前台才发现早就断线了。
+
+**怎么做**：
+
+1. **开后台模式**：Xcode → 左侧项目导航器点蓝色工程图标 → TARGETS 下选中 App → Signing & Capabilities → 左上角 + Capability → 搜索 Background Modes 并双击 → 勾选 **Uses Bluetooth LE accessories**。勾完后 `Info.plist` 里自动多出 `UIBackgroundModes` 数组，值为 `bluetooth-central`（想看原始键名，在 Info.plist 编辑器里右键任一键 → Show Raw Keys/Values）。同一面板里的 **Acts as a Bluetooth LE accessory**（`bluetooth-peripheral`）是 App 自己扮演外设时才用的，别两个都勾。
+2. **它给了什么**：后台仍能发现、连接、读写设备；`CBCentralManagerDelegate` 和 `CBPeripheralDelegate` 的任何回调触发时，系统都会把 App 叫醒。
+3. **它收走了什么**：后台扫描时允许重复广播的选项被忽略，同一台设备的多次广播合并成一次回调；所有正在扫描的 App 都在后台时，扫描间隔会被拉长，发现设备更慢。每次被叫醒只有约 10 秒处理事件，干完就停，不要借机做无关的活。
+4. **配状态恢复**：① 给每个 `CBCentralManager` 生成一个固定的字符串标识，存进 `UserDefaults`；② 每次启动创建 `CBCentralManager` 时，通过 `CBCentralManagerOptionRestoreIdentifierKey` 把标识传进去；③ 实现 `centralManager(_:willRestoreState:)`，从回调参数的字典里取回断开前在线的设备和进行中的扫描；④ 回到前台后照常从 `discoverServices` 开始走 7.14 的四步链。
+
+```swift
+func makeCentralManager(delegate: CBCentralManagerDelegate) -> CBCentralManager {
+    let key = "MyCentralManagerUID"
+    let uid = UserDefaults.standard.string(forKey: key) ?? UUID().uuidString
+    UserDefaults.standard.set(uid, forKey: key)     // 每次启动都传同一个标识
+    return CBCentralManager(delegate: delegate, queue: nil,
+                            options: [CBCentralManagerOptionRestoreIdentifierKey: uid])
+}
+```
+
+标识必须自己持久化，不能指望启动参数：采用 `UISceneDelegate` 的 App 启动时 `launchOptions` 恒为 `nil`。状态恢复的完整流程（恢复时序、重新订阅、哪些状态不会被保留）见姊妹篇。
+
+**两个补充**：
+
+- 确实不需要后台常驻的 App，可以在 `connect` 时传 `CBConnectPeripheralOptionNotifyOnDisconnectionKey: true`：App 被挂起期间设备断开，系统会弹一条提示，用户点开 App 再处理。
+- iOS 26 起，App 在进入后台前启动了 Live Activity（实时活动，显示在锁屏和灵动岛上的持续更新内容），并且已经创建过 `CBManager`，Core Bluetooth 在后台可以拥有和前台相同的权限，比如不指定服务 UUID 的扫描。升级中锁屏要不要依赖它，以官方文档和真机耗电表现为准。
+
+### 1.7 设备、服务、特征、特征值：GATT 的四层
+
+**是什么**：App 连上设备后读写的数据，在 GATT（Generic Attribute Profile，通用属性描述文件，BLE 统一的数据组织方式）里按四层组织。服务 Service 是功能，特征 Characteristic 是功能下的一个数据项，特征值 Characteristic Value 是这个数据项里装的内容。
+
+| 层 | 属于什么维度 | 比喻 | 用什么标识 | 会不会变 |
+|---|---|---|---|---|
+| 设备 | 硬件 | 一栋楼 | MAC 地址（iOS 不开放给 App）和 `identifier`（见 2.11） | 固件不改，标识不变 |
+| 服务 Service | 功能 | 楼里的一个部门 | UUID | 固件不改就不变 |
+| 特征 Characteristic | 数据项 | 部门里的一个房间 | UUID，另带读、写、订阅几种属性 | 固件不改就不变 |
+| 特征值 Value | 数据 | 房间里此刻装的东西 | 没有标识，它本身就是内容 | 每次读写都可能不同 |
+
+**为什么需要**：分清层次，才知道哪个不变、哪个会变、用什么去找。服务和特征是固件定义的骨架；特征值是骨架上流动的数据。同一个 UUID 出现在两台设备上，各自的值互不相干，所以读写之前先明确是哪台设备的哪个特征。数据经常变时用订阅让设备主动推送，而不是反复读取（见 1.1 第 ④ 步）。
+
+**UUID 是什么**：UUID 是给服务或特征起的名字，相当于门牌号；特征值是房间里的内容。以电池电量为例，特征的 UUID 是 `0x2A19`，读到的特征值 `0x5A` 表示 90%。UUID 常见两种长度：16 位的如 `0x2A19`，是蓝牙标准给通用数据项规定的编号；128 位的如 `8D53DC1D-1DB7-4CD3-868B-8A527460AA84`，写成 8-4-4-4-12 五段，厂商自定义的服务和特征用这种，避免和别人重名。
+
+**怎么用**：代码里先用 UUID 找到特征，再从特征上读值，两步不能颠倒。完整代码见 1.8。
+
+### 1.8 特征值：格式与查看方法
+
+**是什么**：特征值没有固定格式，本质上是一个字节数组，ATT 规范规定最长 512 字节。里面装什么、怎么解释，由定义这个特征的规范决定。读到两个字节的 `12 34` 时，它有三种看法，App 拿到的永远是第一种，后两种要你按规范解析：
+
+| 看法 | 结果 | 说明 |
+|---|---|---|
+| 原始字节（十六进制） | `12 34` | 最原始的形式，工具默认这样显示 |
+| 当成数字 | `0x1234` = 4660 | 按大端解释；按小端则是 `0x3412` = 13330（见 4.7） |
+| 当成文本 | 乱码 | 这两个字节不是可读字符 |
+
+**格式由谁定**：看特征属于哪个服务。
+
+- **蓝牙标准服务**：格式由蓝牙技术联盟的规范写死。数值类如电池电量（`0x2A19`），1 字节的 0–100；字符串类如设备名称（`0x2A00`），UTF-8 编码的文本；结构化类如心率测量（`0x2A37`），第 1 个字节是标志位，后面才是心率值。
+- **厂商自定义服务**：格式由固件文档定义。多字节字段要问清字节序（见 4.7），多个字段的帧要问清每个字段的顺序和宽度（见 4.5）。接手设备时先向硬件同事要这份文档。
+
+**怎么查看（方法一：nRF Connect，不写代码）**：
+
+1. App Store 安装 nRF Connect，打开 iPhone 的蓝牙。
+2. 底部进入 Scanner → 等列表出现设备 → 点设备名右侧的 CONNECT。
+3. 切到 Services 标签，这里列出设备的服务表。
+4. 点一个服务展开，下面是它的特征，名称是 UUID，旁边标着 READ、WRITE、NOTIFY 这类权限。
+5. 点特征右侧的向下箭头读取一次，值显示在特征下方，同时写进 Log 标签，形如 `Value read: 12 34`。
+6. 只能订阅的特征（标 NOTIFY、没有 READ）读会报 `Read Not Permitted`，改点订阅图标（几个向下的箭头），之后每次推送都记在 Log 里。
+
+不同版本的按钮图标略有差别，读、写、订阅三个操作都在同一行。
+
+**怎么查看（方法二：自己的 App）**：读取是异步的，分"发起读取"和"收到结果"两步，并且必须先走完 7.14 的发现流程。
+
+```swift
+// ① 发起读取：characteristic 是 didDiscoverCharacteristicsFor 回调里拿到的
+peripheral.readValue(for: characteristic)
+
+// ② 结果在回调里
+func peripheral(_ peripheral: CBPeripheral,
+                didUpdateValueFor characteristic: CBCharacteristic,
+                error: Error?) {
+    if let error = error { print("读取失败: \(error)"); return }
+    let bytes = characteristic.value ?? Data()
+    // 打印成两位一组的十六进制，例如 "12 34"
+    let hex = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+    print("特征 \(characteristic.uuid): \(hex)")
+}
+
+// 不支持读取的特征改成订阅，推送同样走 didUpdateValueFor
+peripheral.setNotifyValue(true, for: characteristic)
+```
+
+**常见卡点**：
+
+- **Services 列表是空的**：链路通了但服务还没发现出来，等几秒或断开重连。
+- **读取报 `readNotPermitted`**：特征不支持读取，看权限标注，改用订阅。
+- **读出来是空的**：设备此刻还没填值，等它推送或稍后再读。
+
+### 1.9 本文范围
+
+动手之前先把 1.3–1.8 读一遍：确认设备走哪条通道、哪些功能归系统管、后台要不要开，以及数据是怎么组织和读取的。
+
+本文只讲连接建立之后的工程实践：链路断了怎么办（第二章）、设备固件怎么升级（第三、四、五章）、怎么动手跑通一次（第六章）、出问题怎么排查（第七章）。示例语境是 OBD 诊断盒，机制对智能硬件、物联网设备通用。多台设备同时在线（2.9）、手机连着 CarPlay 时的影响（2.10）、协议怎么设计（4.4–4.7）、连接管理器的生命周期与时序这类疑难问题（7.8–7.15）、不同手机和不同固件之间的差异（第十章）也在本文范围。
 
 ---
 
@@ -219,13 +407,13 @@ session.handleDisconnect(error: error)      // 后面的逻辑全在 session 内
 | 无线 CarPlay，车机热点 5GHz | 只负责发现、配对和回连，走 iAP2 协议（苹果配件与 iOS 之间的私有通信协议） | Wi-Fi |
 | 无线 CarPlay，车机热点 2.4GHz | 同上，但会话建立后 iPhone 会通知车机断开与这台手机的蓝牙连接 | Wi-Fi |
 
-音乐的数据流走数据线或 Wi-Fi，从不上蓝牙；OBD 盒走的是 BLE。顺带一提，iPhone 上的 OBD 盒只能是 BLE：iOS 不向第三方 App 开放经典蓝牙的串口协议 SPP（Serial Port Profile，安卓 OBD 盒常用的那种），只有 MFi（Made for iPhone）认证配件例外。所以 OBD 连接和车机与手机之间的经典蓝牙连接不是同一类链路，Apple 的 CoreBluetooth 文档里也没有"连接 CarPlay 会影响外设连接"的规定。
+音乐的数据流走数据线或 Wi-Fi，从不上蓝牙；OBD 盒走的是 BLE。顺带一提，iPhone 上的 OBD 盒只能是 BLE：iOS 不向第三方 App 开放经典蓝牙的串口协议 SPP（Serial Port Profile，安卓 OBD 盒常用的那种），只有 MFi（Made for iPhone）认证配件例外（各条通道的边界见 1.5）。所以 OBD 连接和车机与手机之间的经典蓝牙连接不是同一类链路，Apple 的 CoreBluetooth 文档里也没有"连接 CarPlay 会影响外设连接"的规定。
 
 **要考虑的四个方面**：
 
 1. **频段共存（Coexistence，一条路上汽车和自行车分时通行）**。BLE、经典蓝牙和 2.4GHz Wi-Fi 都挤在 2.4GHz ISM 频段（Industrial, Scientific, Medical，免许可的公共频段），手机里它们共用同一套天线和射频，靠分时轮流发言。无线 CarPlay 的热点如果是 2.4GHz，音乐就是一股持续的 Wi-Fi 数据流，BLE 的连接事件被挤到夹缝里，表现为延迟抖动变大、吞吐下降、重传变多。Apple 因此要求：车机热点跑在 5GHz 才允许在 CarPlay 会话期间连接额外的蓝牙协议；跑在 2.4GHz 时，会话期间要关掉蓝牙以免干扰。这条规定管的是车机和手机之间那条蓝牙链路，手机自身的 BLE 会不会因此降速，官方没有写【待实测】。5GHz 与 BLE 频段不重叠，干扰基本可以排除。车机频段用 Wi-Fi 分析类 App 看车机热点即可；后装的无线 CarPlay 盒子不少只支持 2.4GHz，是重点测试对象。
 2. **连接数占用**。无线 CarPlay 的车机和手机之间有一条经典蓝牙配对关系，再加上 OBD 盒、耳机、胎压传感器，总数逼近 2.9 说的上限时会报 `connectionLimitReached`。经典蓝牙连接和 BLE 连接是否共用同一个上限，官方没有说明【待核验】，稳妥做法是按 2.9 在 App 层排队。
-3. **后台与锁屏，最容易踩的一个**。连着 CarPlay 时手机多半锁屏放在口袋或包里，App 处于后台。已建立的 BLE 连接不会因为进后台而断开，但 App 要收 notify、要在断线后重连，前提是 `Info.plist` 里声明了 `bluetooth-central` 后台模式：声明了，系统会在特征值更新、连接建立或断开时把 App 叫醒；没声明，App 被挂起后既收不到数据也没法重连，看上去就是"一上车就断"。后台状态下扫描还会变慢，重复广播被合并、扫描间隔被拉长，重连时更容易表现为"扫不到设备"，这也是 2.4 让你先用 `retrieveConnectedPeripherals` 再扫描的原因。后台细节见姊妹篇。
+3. **后台与锁屏，最容易踩的一个**。连着 CarPlay 时手机多半锁屏放在口袋或包里，App 处于后台。已建立的 BLE 连接不会因为进后台而断开，但 App 要收 notify、要在断线后重连，前提是 `Info.plist` 里声明了 `bluetooth-central` 后台模式（配置步骤见 1.6）：声明了，系统会在特征值更新、连接建立或断开时把 App 叫醒；没声明，App 被挂起后既收不到数据也没法重连，看上去就是"一上车就断"。后台状态下扫描还会变慢，重复广播被合并、扫描间隔被拉长，重连时更容易表现为"扫不到设备"，这也是 2.4 让你先用 `retrieveConnectedPeripherals` 再扫描的原因。后台细节见姊妹篇。
 4. **OTA 的时机**。App 在后台能跑的时间有限，几 MB 的固件在后台传输很容易被挂起而超时；再叠加第 1 点的频段争用，速度会进一步打折。OTA 一律在前台做，界面上提示用户停车后升级，行驶中不发起。
 
 **测试矩阵**：每种形态都要在真车上跑一遍，结果记进第十章的设备适配表。
@@ -244,6 +432,51 @@ session.handleDisconnect(error: error)      // 后面的逻辑全在 session 内
 - 声明 `bluetooth-central` 后台模式；重连按 2.4 的三招和 2.5 的退避来写，不要为 CarPlay 场景另写一套逻辑。
 - 给每次断连打上环境标签：是否在后台、音频是否走车机。App 层没有直接查询"是否连着 CarPlay"的 API，可以通过 `AVAudioSession` 的输出线路变化通知（`routeChangeNotification`）间接推断【待核验】。
 - 车机 Wi-Fi 频段写进适配表；2.4GHz 的车型把窗口确认参数调小（见 7.6），用更多回执换稳定性。
+
+### 2.11 重连靠的是 identifier，不是特征值
+
+**是什么**：`identifier` 是 iOS 给每台外设生成的编号，`CBPeripheral` 对象上的只读属性，类型是 UUID。系统在发现设备时就把它填好，App 不用也不能自己生成，直接读。
+
+**为什么需要**：特征值会变，而且断开就失效（见 1.2）。重连要回答的是"这台设备是谁"，用的是另一套数据：
+
+| 数据 | 谁保存 | 断开后还在吗 | 用途 |
+|---|---|---|---|
+| `identifier` | App 自己存，比如存进 `UserDefaults` | 在，只要存过 | 重连时的钥匙 |
+| 设备档案（地址、配对信息等） | iOS 系统 | 在 | 系统据此找到设备本体 |
+| 服务、特征、订阅 | iOS 缓存 | 对象失效，要重新发现 | 重连后重建（见 2.4） |
+| 特征值 | 读的时候才有 | 不在 | 重连后重新读 |
+
+**identifier 从哪里拿**：拿到 `CBPeripheral` 对象就能读。第一次连接时在扫描回调里把它存下来：
+
+```swift
+func centralManager(_ central: CBCentralManager,
+                    didDiscover peripheral: CBPeripheral,
+                    advertisementData: [String: Any], rssi RSSI: NSNumber) {
+    // uuidString 把 UUID 转成可以存成字符串的形式
+    UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: "obdBox")
+    sessions[peripheral.identifier] = DeviceSession(peripheral: peripheral)   // 持有对象（见 7.9）
+}
+
+// 重连时按存下的 identifier 取回对象，直接连接，不必重新扫描
+let id = UUID(uuidString: UserDefaults.standard.string(forKey: "obdBox")!)!
+if let p = central.retrievePeripherals(withIdentifiers: [id]).first {
+    central.connect(p)        // 连上后照常走发现服务、订阅通知
+}
+```
+
+拿到对象的三种方式：
+
+| 方式 | 场景 | 入口 |
+|---|---|---|
+| 扫描发现的回调 | 第一次连接，设备在广播 | `didDiscover` 回调的参数 |
+| 按 identifier 取回 | 重连，之前存过 | `retrievePeripherals(withIdentifiers:)` |
+| 按服务取回 | 重连，设备可能还连在系统上 | `retrieveConnectedPeripherals(withServices:)` |
+
+**三个边界**：
+
+- **它不是 MAC 地址**。MAC 地址是设备的硬件地址，6 个字节，写成 `0C:53:B7:5E:5D:3F` 这种形式。iOS 不把外设的 MAC 开放给 App，用 `identifier` 代替，也从它推不出 MAC。
+- **换一台手机就不一样**。同一台设备在同一台手机上，扫到两次得到的是同一个 `identifier`，可以用来给设备去重（见 2.9）；所以它只能用于本机重连。跨手机识别设备靠设备上报的序列号或广播里的厂商数据（见第十章）。
+- **取回对象不等于连得上**。`retrievePeripherals` 只是把对象还给 App，设备没在广播时 `connect` 会一直等，要自己加超时计时器（见 2.6）。
 
 ---
 
@@ -387,7 +620,7 @@ func tryParse(_ b: [UInt8]) -> (Frame, Int)? {
 
 `Frame` 是自定义结构体，`.invalid` 表示这一段丢弃、不计入业务。断连时记得把 buffer 清空，否则重连后第一帧一定校验失败（见 2.3）。
 
-**字节序** Endianness 是另一个高频坑：长度、序号、CRC 这些占多个字节的字段，高字节在前（大端 Big-Endian）还是低字节在前（小端 Little-Endian），必须和固件文档逐字段对齐。两边字节序不一致时，表现为"长度永远大得离谱"或"CRC 永远不对"。
+**字节序** Endianness 是另一个高频坑：长度、序号、CRC 这些占多个字节的字段，高字节在前（大端 Big-Endian）还是低字节在前（小端 Little-Endian），必须和固件文档逐字段对齐。两边字节序不一致时，表现为"长度永远大得离谱"或"CRC 永远不对"（原理、读写代码和定位方法见 4.7）。
 
 ### 4.6 协议版本与能力协商
 
@@ -401,6 +634,59 @@ func tryParse(_ b: [UInt8]) -> (Frame, Int)? {
 
 **固件侧的配合约定**：新增字段只能追加在帧尾，已有字段的位置和长度不能动；这样旧 App 遇到新固件至少还能解出前面一段。
 
+### 4.7 字节、十六进制与字节序：读对多字节的数
+
+**是什么**：拆帧之后，帧里的每个字段都是若干个字节，要先把字节还原成数才能用。四个词要分清。
+
+| 词 | 英文 | 比喻 | 一句话说明 |
+|---|---|---|---|
+| 字节 | Byte | 一个只能装 0–255 的小格子 | 8 个二进制位；蓝牙收发的 `Data` 就是一个接一个的字节 |
+| 十六进制 | Hexadecimal | 逢十六进一的记数法 | 用 0–9、A–F 书写；一位十六进制对应 4 个二进制位，所以一个字节正好写成两位，范围 `00`–`FF` |
+| 高字节 / 低字节 | Most / Least Significant Byte（MSB / LSB） | 十进制里的千位 / 个位 | 多字节的数里权重最大 / 最小的那个字节 |
+| 字节序 | Endianness | 排队上车：谁先发 | 大端 Big-Endian 高字节先发，小端 Little-Endian 低字节先发 |
+
+三处容易读错的地方：
+
+- `0x12` 是两位十六进制，也就是一个字节，值是 1×16 + 2 = 18，不是十二。前缀 `0x` 只是"这是十六进制"的标记。
+- 一个数占几个字节由数值大小决定：一个字节最多表示 255，更大的数就要多个字节。`0x12345678` 是 8 位十六进制，两位一组切成 4 个字节：`12 | 34 | 56 | 78`。字节序只对两个及以上字节的数才有意义。
+- "位序"和"字节序"不是一回事。位序 Bit Order 是一个字节内部 8 个位的先后，由蓝牙硬件处理，App 接触不到；字节序是字节和字节之间的先后，才是 App 要处理的。
+
+**为什么需要**：蓝牙只能一个字节一个字节地发，一个占两个字节的数没有天然的先后顺序，发送方和接收方必须约定。约定不一致时，`0x1234` 会被读成 `0x3412`。
+
+| 发送方怎么发 | 第 1 个到达 | 第 2 个到达 | 接收方按小端读（先到的是低字节） |
+|---|---|---|---|
+| 大端：高字节先发 | 12 | 34 | `0x3412`，读反了 |
+| 小端：低字节先发 | 34 | 12 | `0x1234`，正确 |
+
+读反的结果有固定的样子：两位两位对调，数字都还在。看到这种数，直接去查两端的字节序约定，不用怀疑链路丢包。
+
+**怎么读、怎么写**：按固件文档里该字段的顺序逐字节显式拼接，不依赖任何默认值。
+
+```swift
+let data: Data = [0x12, 0x34]                          // 按到达顺序排列的两个字节
+
+let big = UInt16(data[0]) << 8 | UInt16(data[1])      // 先到的是高字节 → 0x1234
+let little = UInt16(data[0]) | UInt16(data[1]) << 8   // 先到的是低字节 → 0x3412
+
+var out = Data()
+out.append(UInt8(value >> 8))                         // 按大端写：高字节在前
+out.append(UInt8(value & 0xFF))
+```
+
+**排查三步**：
+
+1. **看原始字节**：nRF Connect 连上设备，读一次特征值，界面显示的就是按到达顺序排列的字节。记下前两个，和固件文档里该字段的顺序对照。
+2. **用 `0x0001` 当测试值**：大端发是 `00 01`，小端发是 `01 00`，顺序一眼可见。不要用 `0x1111` 这种两个字节相同的值，读反了也看不出来。
+3. **核对两端的约定**：固件文档写的是什么顺序，App 解析代码按什么顺序。逐字段核对，不要假设整份协议是统一的。
+
+**三个提醒**：
+
+- **iPhone 是小端**。用 `withUnsafeBytes(of:)` 这类直接拷贝内存的办法发多字节的数，发出去的是 iPhone 的内存字节，也就是小端；对方按大端读就反了。发送时按协议顺序逐字节写。
+- **原始字节和预期相反，不一定是 bug**。工具按到达顺序原样显示，小端的 `0x1234` 显示成 `34 12` 是正常的。判断标准只有一个：读的一方拼出来的数值对不对。
+- **字段的字节数由协议文档规定**，和 BLE 单包上限（MTU，见 3.4）是两回事：MTU 限制一趟能装多少字节，字段宽度规定一个数占多少字节。字段是 2 字节，值再小也要发满 2 字节，不足补 0。
+
+**蓝牙规范里的默认值**：GATT 规范规定，除特征值以外的多字节字段都按小端传输；特征值默认也是小端，除非定义该特征的规范另有规定。厂商自定义的协议不一定遵守这个默认，仍以固件文档为准。
+
 ---
 
 ## 五、现成方案：Nordic DFU 库
@@ -408,6 +694,8 @@ func tryParse(_ b: [UInt8]) -> (Frame, Int)? {
 ### 5.1 什么时候用它
 
 如果设备用的是 Nordic 芯片方案（nRF51 / nRF52 系列，带 SoftDevice 和 DFU Bootloader），不必手写第四章的整套协议，直接用官方库 NordicDFU。注意边界：**它是为 nRF5 SDK 设备设计的，不支持 nRF Connect SDK（NCS）/ MCUboot 方案**——那类设备要用 nRF Connect Device Manager 库。接手项目时先问清设备用哪套 SDK，再选库。
+
+怎么分辨是哪套方案：用 nRF Connect 看服务表（方法见 1.8）。里面出现名为 **SMP Service** 的服务（UUID `8D53DC1D-1DB7-4CD3-868B-8A527460AA84`，下面只有一个特征），说明设备是 MCUboot 方案，升级就走这个服务。SMP 是 Simple Management Protocol（简单管理协议），App 发请求用不带回执的写入，设备的响应通过通知返回。蓝牙规范里 SMP 另有一个意思，Security Manager Protocol（安全管理协议），负责配对和加密，它不是 GATT 服务，不会出现在服务表里。
 
 ### 5.2 两个官方要求，提前知道少踩坑
 
@@ -633,7 +921,7 @@ Podfile 里加一行 `pod 'NordicDFU'` → 终端执行 `pod install` → 之后
 **原理（新手版）**：更常见的原因不是 CarPlay 抢了蓝牙，而是手机锁屏进了口袋、App 退到后台被挂起（见 2.10 第 3 点）。另一类是车机无线 CarPlay 的热点跑在 2.4GHz，和 BLE 抢同一个频段，链路质量变差直到超时断开（见 2.10 第 1 点）。两者在日志里长得不一样：前者 App 根本没收到断连回调，因为被挂起了；后者回调里带着超时或链路错误。
 
 **怎么办**：
-1. 查 `Info.plist` 有没有 `bluetooth-central`。没有就加上，多数情况到这一步就解决了。
+1. 查 `Info.plist` 有没有 `bluetooth-central`。没有就加上（配置步骤见 1.6），多数情况到这一步就解决了。
 2. 有后台模式仍然断，把手机放在车机上别锁屏再试：不锁屏正常，继续查后台（见姊妹篇）；不锁屏也断，转向查频段，看车机热点是不是 2.4GHz。
 3. 用 PacketLogger（见 8.4）抓一段 HCI 日志，看断开是谁发起的、原因码是什么，和 2.8 的"设备主动断开 error 为 nil"区分开。
 4. 确认没有同时连太多设备触发 `connectionLimitReached`（见 2.9）。
@@ -768,6 +1056,19 @@ Xcode 自带的 Thread Sanitizer（检查线程问题的工具，Product → Sch
 
 **预防**：心跳逻辑放进 session，和重连退避共用同一套状态机；"最后一条数据的时间戳"在界面上显示出来，用户比日志更早发现问题。
 
+### 7.16 设备只带经典蓝牙 SPP：iOS 怎么都扫不到、连不上
+
+**现象**：硬件给的是一块经典蓝牙串口模块（HC-05、HC-06 这一类，规格书写着"SPP"或"RFCOMM"）。安卓手机用串口 App 能连，iPhone 上自己的 App 用 `scanForPeripherals` 扫不到，nRF Connect、LightBlue 也扫不到，只有在"设置 → 蓝牙"里能看到它。
+
+**原理（新手版）**：这类设备只在经典蓝牙上提供 SPP，也就是"把蓝牙当串口线"的描述文件（见 1.4）。iOS 的扫描接口只发现 BLE 广播，第三方 App 又不允许使用 SPP，两头都堵着，所以不是代码问题，换什么写法都连不上。"设置 → 蓝牙"里能配对，是系统替用户配对了，数据通道并没有开放给 App。
+
+**怎么办**：
+1. 先确认设备形态：nRF Connect 扫不到、"设置 → 蓝牙"里能看到的，基本就是纯经典设备。
+2. 请硬件确认固件有没有 GATT 服务，经典链路上的（见 1.5）或 BLE 的都行。有，按 1.5 的入口写；没有，让硬件加 BLE：像 ESP32 这类同时支持两种蓝牙的芯片改固件即可，HC-05 所用的那类纯经典模块只能换硬件。
+3. 硬件确实改不了（比如用户手里已经有安卓专用的旧设备），iOS 端只能在设备列表和商店说明里明示"不支持该设备"，不要花时间找绕过的办法。
+
+**预防**：选型阶段把"设备提供 BLE GATT 服务，服务和特征的 UUID 有文档"列为硬件准入条件；把 1.5 的框架选型表带进和硬件的第一次需求评审。
+
 ---
 
 ## 八、高频速查表
@@ -859,6 +1160,35 @@ didConnect → discoverServices → didDiscoverServices
           → markReady，业务层才能发第一条指令（见 7.14）
 ```
 
+### 8.8 设备规格书关键词 → iOS 侧做法
+
+| 规格书上的写法 | iOS 侧做法 | 详见 |
+|---|---|---|
+| BLE 5.x、GATT、服务 UUID | CoreBluetooth，本文全部适用 | 1.1 |
+| 经典蓝牙，且固件带 GATT 服务 | 还是 CoreBluetooth，改用连接事件入口 | 1.5 |
+| A2DP、HFP、AVRCP | 系统接管，App 不写蓝牙代码 | 1.4 |
+| SPP、RFCOMM | 不开放，设备需要加 BLE | 7.16 |
+| iAP2、MFi | ExternalAccessory | 1.5 |
+| 服务表里有 SMP Service（UUID `8D53DC1D-…`） | MCUboot 方案，升级用 nRF Connect Device Manager 库，不能用 NordicDFU | 5.1 |
+
+### 8.9 字节数与数值范围
+
+| 字节数 | 十六进制位数 | 固件文档里的常见写法 | 无符号范围 |
+|---|---|---|---|
+| 1 | 2 | uint8、u8 | 0–255 |
+| 2 | 4 | uint16、u16 | 0–65535 |
+| 4 | 8 | uint32、u32 | 0–4,294,967,295 |
+
+一位十六进制等于 4 个二进制位，一个字节等于两位十六进制。多字节的字段先问清顺序再读（见 4.7）。
+
+### 8.10 MAC 地址、identifier、UUID 的区别
+
+| 名称 | 标识什么 | 长什么样 | App 能不能拿到 |
+|---|---|---|---|
+| MAC 地址 | 一台设备 | 6 个字节，如 `0C:53:B7:5E:5D:3F` | iOS 不开放；设备把它放进广播数据时才能读到 |
+| identifier | iOS 眼里的一台外设 | 系统生成的 UUID | 能，`peripheral.identifier`；换手机会变（见 2.11） |
+| UUID | 一个服务或一个特征 | 16 位如 `0x2A19`；128 位如 `8D53DC1D-…` | 能，`service.uuid`、`characteristic.uuid`（见 1.7） |
+
 ---
 
 ## 九、踩坑清单
@@ -887,6 +1217,14 @@ didConnect → discoverServices → didDiscoverServices
 22. `didConnect` 里直接读写特征——服务还没发现，时序竞态导致偶现失败（见 7.14）。
 23. 只凭 `state == .connected` 就显示"已连接"——设备掉电后链路超时前的空窗期，界面在骗人；加心跳（见 7.15）。
 24. 按服务 UUID 过滤扫描，却没确认设备把它放进广播包——设备在广播，App 永远扫不到（见 7.12）。
+25. 接到设备不问"BLE 还是经典蓝牙"就排期——只带 SPP 的经典设备在 iOS 上连不上，代码写多少都没用（见 1.5、7.16）。
+26. 把规格书里的 A2DP、HFP 当成要自己开发的功能——它们由系统接管，App 一行蓝牙代码都不用写（见 1.4）。
+27. 开了后台模式却不配状态恢复——App 被系统回收后扫描和连接全丢，回到前台才发现早就断线（见 1.6）。
+28. 测试字节序用 `0x1111` 这类两个字节相同的值——读反了也看不出来，用 `0x0001`（见 4.7）。
+29. 把 `0x3412` 这种两位两位对调的数当成链路丢包去查——它是字节序读反的特征，查两端的约定（见 4.7）。
+30. 用拷贝内存的方式（`withUnsafeBytes(of:)`）直接发多字节的数——发出去的是 iPhone 的小端字节，对方按大端读就反了；按协议顺序逐字节写（见 4.7）。
+31. 把特征值当重连的依据——断开后服务和特征全部失效，值也没了；重连靠 `identifier`（见 2.11）。
+32. 不看特征权限就直接读——只支持订阅的特征读会报 `readNotPermitted`，改成订阅（见 1.8）。
 
 ---
 
@@ -906,8 +1244,11 @@ didConnect → discoverServices → didDiscoverServices
 | 2.4GHz 干扰 | 车内 Wi-Fi、热点和 BLE 同频，丢包、CRC 错增多 | 协议层靠重传和 CRC 兜底；OTA 时让设备尽量靠近手机 |
 | 手机同时连着 CarPlay | 无线 CarPlay 热点为 2.4GHz 时 BLE 延迟、重传增加；手机锁屏后 App 进后台收不到数据 | 声明 `bluetooth-central`；按 2.10 的矩阵在目标车型实测；OTA 只在前台做 |
 | 后台与状态恢复 | 进后台后扫描和连接被限制，App 被杀后连接丢失 | 见姊妹篇的后台与状态恢复章节 |
+| 设备只有经典蓝牙 SPP | iOS 上 App 扫不到也连不上 | 选型阶段卡住；让硬件提供 BLE 或经典链路上的 GATT（见 1.5、7.16） |
+| 双模设备的配对次数 | 固件不支持 CTKD 时，经典和 BLE 要各配对一次 | 让固件支持 CTKD，配对一次两种链路通用（见 1.5） |
+| 系统版本 | 经典链路上的 GATT、连接事件、CTKD 均为 iOS 13 起；Live Activity 带来的后台权限为 iOS 26 起 | 把最低支持版本写进需求，低版本走 1.6 的常规后台模式 |
 
-**建议维护一张设备适配表**：每接入一款设备、每换一台测试手机，记下协商出的 MTU、连接间隔、设备主动断开时 error 的取值（2.8）、是否实现 Service Changed、车机 CarPlay 类型与热点频段（2.10）。排查兼容性问题时，这张表比任何文档都快。
+**建议维护一张设备适配表**：每接入一款设备、每换一台测试手机，记下设备是 BLE、经典还是双模（1.3）、协商出的 MTU、连接间隔、设备主动断开时 error 的取值（2.8）、是否实现 Service Changed、车机 CarPlay 类型与热点频段（2.10）。排查兼容性问题时，这张表比任何文档都快。
 
 ---
 
@@ -925,6 +1266,11 @@ didConnect → discoverServices → didDiscoverServices
 | 检查蓝牙权限 | iPhone 设置 → 隐私与安全性 → 蓝牙 → 找到 App | 拒绝过的话在这里重新打开（见 7.11） |
 | 看扫描过滤为什么没匹配 | nRF Connect → 设备详情 → Advertisement data | 看服务 UUID 是否在广播包里（见 7.12） |
 | 查时序竞态 | Xcode → Product → Scheme → Edit Scheme → Diagnostics → 勾选 Thread Sanitizer | 真机跑一遍连接流程（见 7.14） |
+| 开后台模式 | Xcode → 选中 App Target → Signing & Capabilities → + Capability → Background Modes → 勾选 Uses Bluetooth LE accessories | `Info.plist` 自动生成 `UIBackgroundModes: bluetooth-central`（见 1.6） |
+| 判断设备走哪条通道 | 看规格书关键词（8.8）；nRF Connect 扫一遍，再看 iPhone 设置 → 蓝牙 | BLE 设备两处都见得到；纯经典设备只在"设置"里见得到（见 1.5、7.16） |
+| 看特征值的原始字节 | nRF Connect → 连接设备 → 点开特征 → 读 Value | 显示的就是按到达顺序排列的字节，用来核对字节序（见 4.7） |
+| 读某个特征的值 | nRF Connect → Scanner → CONNECT → Services → 展开服务 → 点特征右侧的向下箭头或订阅图标 | 值显示在特征下方，也写进 Log（见 1.8） |
+| 查看 identifier | Xcode 断点停在拿到 `CBPeripheral` 的回调里 → 控制台输入 `po peripheral.identifier` | 把 `uuidString` 存下来用于重连（见 2.11） |
 
 **排障"动手顺序"速查**：
 
@@ -962,3 +1308,15 @@ didConnect → discoverServices → didDiscoverServices
 - [nRF Connect Device Manager（GitHub）](https://github.com/nordicsemi/IOS-nRF-Connect-Device-Manager/)（NCS / MCUboot 设备的升级库，与 NordicDFU 适用范围不同）
 - [NSBluetoothAlwaysUsageDescription](https://developer.apple.com/documentation/BundleResources/Information-Property-List/NSBluetoothAlwaysUsageDescription)（蓝牙权限键，不声明则调用即崩）
 - [Nordic 官方文档站](https://docs.nordicsemi.com/)（nRF5 SDK、bootloader 与 DFU 示例，动态内容以此为准）
+- [Core Bluetooth（框架页）](https://developer.apple.com/cn/documentation/corebluetooth)（与低能耗和 BR/EDR 设备通信；iOS 26 起配合 Live Activity 的后台权限；见 1.5、1.6）
+- [WWDC19 901：Core Bluetooth 新功能](https://developer.apple.com/cn/videos/play/wwdc2019/901/)（经典链路上的 GATT、连接事件、CTKD 与描述文件桥接；见 1.5）
+- [Using Core Bluetooth Classic（示例工程）](https://developer.apple.com/documentation/corebluetooth/using-core-bluetooth-classic)（可下载的官方示例）
+- [registerForConnectionEvents(options:)](https://developer.apple.com/documentation/corebluetooth/cbcentralmanager/registerforconnectionevents(options:))（登记连接事件，iOS 13 起；见 1.5）
+- [CBConnectPeripheralOptionEnableTransportBridgingKey](https://developer.apple.com/documentation/corebluetooth/cbconnectperipheraloptionenabletransportbridgingkey)（BLE 连上后顺带连接经典蓝牙描述文件；见 1.5）
+- [Apple 支持：iOS 和 iPadOS 支持的蓝牙描述文件](https://support.apple.com/zh-cn/102842)（A2DP、HFP、AVRCP 等描述文件清单，清单里没有 SPP；动态内容以此为准）
+- [蓝牙技术联盟：Hands-Free Profile 1.8](https://www.bluetooth.com/specifications/specs/hands-free-profile-1-8/)（HFP 规范原文）
+- [External Accessory](https://developer.apple.com/documentation/externalaccessory/)（MFi 认证配件的通信框架；见 1.5）
+- [MFi Program FAQs](https://mfi.apple.com/en/faqs.html)（哪些配件不需要加入 MFi 计划；见 1.5）
+- [Central Manager State Restoration Options](https://developer.apple.com/documentation/corebluetooth/central-manager-state-restoration-options)（持久化恢复标识的做法；见 1.6）
+- [蓝牙技术联盟：Generic Attribute Profile（GATT）规范](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-62/out/en/host/generic-attribute-profile--gatt-.html)（多字节字段与特征值的字节序规定；见 4.7）
+- [Nordic 文档：SMP Transport Specification](https://docs.nordicsemi.com/bundle/ncs-2.6.5/page/zephyr/services/device_mgmt/smp_transport.html)（SMP 服务的 UUID 与收发方式；见 5.1）
